@@ -90,3 +90,20 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .nd{background:rgba(255,107,94,.14)}
 .nd.w{background:rgba(251,191,36,.14)}
 .confirmGlyph{background:var(--blueWash);color:var(--blue)}
+
+/* Contrast fix (Oct 28, 2026): the Midnight Graphite override flipped text to light
+   but left several light surfaces untouched, so light text sat on white/gray.
+   These rules win by order and restore dark surfaces or dark text on light ones. */
+#reportBody{background:#232329}
+.reportMeta{background:#232329;border-color:var(--line);box-shadow:var(--shadow2)}
+.nav a{color:var(--secondary)}
+.nav a:hover{color:var(--ink)}
+.sw button,.chips button{background:#2e2e35;color:var(--secondary)}
+.sw .on{background:var(--blue);color:#04161d}
+.nd{background:rgba(255,107,94,.16)}
+.nd.w{background:rgba(251,191,36,.16)}
+.m.on small,.m.on .mailPreview{color:rgba(4,22,29,.72)}
+.reportDelete{color:#ff8a7a}
+.reportDelete:hover{background:rgba(255,107,94,.16)}
+input::placeholder,textarea::placeholder{color:#71717a}
+kbd{color:#a1a1aa}

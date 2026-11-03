@@ -136,9 +136,9 @@ class RebuildFakeChat:
         self.answers = list(answers)
         self.calls = []
 
-    def ask(self, agent, body, request_id, source='discord', attachments=None, no_tools=False):
+    def ask(self, agent, body, request_id, source='discord', attachments=None, no_tools=False, speaker=''):
         self.calls.append({'agent': agent, 'body': body, 'request_id': request_id,
-                           'source': source, 'attachments': attachments, 'no_tools': no_tools})
+                           'source': source, 'attachments': attachments, 'no_tools': no_tools, 'speaker': speaker})
         return self.answers[min(len(self.calls) - 1, len(self.answers) - 1)]
 
 

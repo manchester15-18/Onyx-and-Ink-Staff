@@ -154,12 +154,22 @@ def qc_reports(reports):
     failures maps agent -> [corrections]. blocked is True only when a
     report explicitly states that no further useful work is possible
     without a CEO decision and carries no usable deliverable section.
+
+    A report that is only an "Assignment Needs Retry" stub is skipped:
+    it is a model failure already released for an in-cycle retry, not a
+    content failure, so it must not consume a QC retry or escalate to a
+    CEO decision packet. (Nov 1, 2026 loop fix: without this skip, every
+    degenerate Morgan turn re-packeted on the same thin-deliverable
+    blocker, because the correction task's result never lands in the
+    regenerated file.)
     """
     failures = {}
     blocked = False
     ceo_waiting = 0
     for agent in AGENTS:
         text = (reports or {}).get(agent, "")
+        if str(text or "").strip().startswith("# %s Assignment Needs Retry" % agent):
+            continue
         corrections = qc_report(agent, text)
         if corrections:
             failures[agent] = corrections

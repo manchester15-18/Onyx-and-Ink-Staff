@@ -46,7 +46,7 @@ def artifact_mime(suffix):
 CATALOG = '''Actions (use exact names and argument keys):
 report {project:project name optional,title,text}; document {title,text}; word_document {title,text}; pdf {title,text}; spreadsheet {title,values:[[cells]]}; presentation {title,slides:[text]}; print_sheet {title,file_ids:[generated PNG/JPEG IDs]}; drive_search {query}; drive_download {id,name};
 email {to:one address or staff name or all_agents,subject,body,attachments:[file IDs optional]};
-design {prompt,model:schnell or klein,reference_file_id:optional generated PNG ID for klein edits}; upload {file_id}; share_drive {file_id}; files {}; project_context {}; staff_reports {name:morgan,avery,jordan,cameron,or all}; project_create {name,overview,reason,activate:false}; project_brief_update {project:optional current project,overview,reason}; staff_message {to:Morgan,Avery,Jordan,or Cameron,text,attachments:[generated file IDs optional]}; staff_group_post {text,attachments:[generated file IDs optional]}; discord_voice {text} (send a voice message in your own voice to the Discord staff channel); discord_poll {question,answers:[2-10 options],duration_hours:24} (post a native Discord poll to the staff channel); discord_poll_results {message_id} (read a posted poll's votes); discord_react {message_id,emoji} (react to a Discord message); discord_sticker {name} (send a server sticker by name); voice_tune {note} (refine your own voice direction; never tune another agent); workspace_files {};
+design {prompt,model:schnell or klein,reference_file_id:optional generated PNG ID for klein edits}; upload {file_id}; share_drive {file_id}; files {}; project_context {}; staff_reports {name:morgan,avery,jordan,cameron,or all}; project_create {name,overview,reason,activate:false}; project_brief_update {project:optional current project,overview,reason}; staff_message {to:Morgan,Avery,Jordan,or Cameron,text,attachments:[generated file IDs optional]}; staff_group_post {text,attachments:[generated file IDs optional]}; voice_join {agents:Morgan,Avery,Jordan,or Cameron (comma-separated),reason:why a voice discussion is needed,channel_id:optional voice channel} (ask agents to join a Discord voice call on their own to discuss work together; the bridge picks the request up within seconds, the agents speak in their own voices, and results are posted to the text channels); discord_voice {text} (send a voice message in your own voice to the Discord staff channel); discord_poll {question,answers:[2-10 options],duration_hours:24} (post a native Discord poll to the staff channel); discord_poll_results {message_id} (read a posted poll's votes); discord_react {message_id,emoji} (react to a Discord message); discord_sticker {name} (send a server sticker by name); voice_tune {note} (refine your own voice direction; never tune another agent); workspace_files {};
 products {query:optional}; product_update {id:optional existing/new product ID,title,description,price,image_file_id:optional uploaded/generated image,status:draft,ready,or published}; square_import_website {url:optional public store URL};
 github_site_files {query:optional}; github_site_read {path}; github_preview_patch {path,find,replace,summary}; github_preview_write {path,content,summary};
 github_main_files {query:optional}; github_main_read {path}; github_main_patch_request {path,find,replace,summary};
@@ -448,15 +448,49 @@ class Actions:
             cfg=dotenv_values(self.root/'.env')
             # Discord is the primary staff workspace when enabled. It provides
             # restricted role channels, threads, and normal file delivery.
-            if str(cfg.get('DISCORD_ENABLED','')).lower()=='true' and cfg.get('DISCORD_BOT_TOKEN'):
+            # Gate on the sending agent's own token, not the retired
+            # shared token: a dead shared token must never block an
+            # agent with a live token from posting to the staff floor.
+            sender_token = cfg.get('DISCORD_' + str(self.agent).upper() + '_BOT_TOKEN')
+            if str(cfg.get('DISCORD_ENABLED','')).lower()=='true' and (cfg.get('DISCORD_BOT_TOKEN') or sender_token):
                 from staff.discord_bridge import DiscordBridge
                 result=DiscordBridge(self.root,None,None).send(self.agent,message,files,recipient)
                 if recipient:
                     task=enqueue_staff_task(self.root,self.agent,recipient,message,active_project(self.root)[0])
                     result['task_id']=task['id']
                 return result
-            raise ValueError('Enable Discord and save its shared bot token in Settings.')
+            raise ValueError('Enable Discord and save a bot token in Settings.')
+        if action=='voice_join':
+            # v13 autonomous join: append a request line for the
+            # voice supervisor's poller (bridge process). No Discord
+            # API call here, so this works from any agent cycle and
+            # never depends on the retired shared bot token.
+            import json as _json, time as _time
+            raw = a.get('agents') or a.get('agent') or ''
+            if isinstance(raw, list):
+                agents = [str(x).strip().title() for x in raw]
+            else:
+                agents = [x.strip().title() for x in str(raw).split(',') if x.strip()]
+            agents = [x for x in agents if x in STAFF]
+            if not agents:
+                raise ValueError('Choose at least one of Morgan, Avery, Jordan, Cameron for voice_join.')
+            cfg = dotenv_values(self.root/'.env')
+            req = {
+                'agents': agents,
+                'guild_id': str(a.get('guild_id') or cfg.get('DISCORD_GUILD_ID') or '1559986506989568064'),
+                'channel_id': str(a.get('channel_id') or '1559986508000133183'),
+                'reason': self.text(a, 'reason', 300) or 'Agent-requested voice discussion',
+                'text_channel': str(a.get('text_channel') or cfg.get('DISCORD_STAFF_CHANNEL_ID') or ''),
+                'requested_by': self.agent,
+                'ts': _time.time(),
+            }
+            qpath = Path(self.root) / 'work' / 'voice-join-requests.jsonl'
+            qpath.parent.mkdir(parents=True, exist_ok=True)
+            with qpath.open('a') as f:
+                f.write(_json.dumps(req) + '\n')
+            return {'result': 'Voice join requested for ' + ', '.join(agents) + '. The bridge picks it up within seconds; results will be posted to the text channels.', 'agents': agents, 'reason': req['reason']}
         if action=='square_import_website':
+
             if self.agent!='Jordan':raise ValueError('Only Jordan manages Square catalog imports.')
             from staff.square_commerce import SquareCommerce
             from staff.website_catalog import collect,download_image

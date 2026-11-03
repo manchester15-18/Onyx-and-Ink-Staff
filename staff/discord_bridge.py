@@ -50,6 +50,29 @@ MAX_AUDIO_BYTES=15_000_000
 # bots do not register their own copies: the commands would otherwise
 # appear once per bot in the same menu. Replies still go out under the
 # answering agent's own token when one is configured.
+DISCORD_SPEAKERS_BY_ID = {
+    '810500798655102976': 'James, the CEO',
+    '1563607455810715681': 'Jaunee, the Vice President',
+    # Staff bots, so agents can message and answer each other.
+    '1566084731571933294': 'Morgan',
+    '1566084814824538333': 'Avery',
+    '1559988287333203970': 'Jordan',
+    '1566084948249673819': 'Cameron',
+}
+
+STAFF_BOT_IDS = {
+    '1566084731571933294': 'Morgan',
+    '1566084814824538333': 'Avery',
+    '1559988287333203970': 'Jordan',
+    '1566084948249673819': 'Cameron',
+}
+
+AGENT_TALK_CAP = 6
+AGENT_TALK_WINDOW_SECONDS = 600
+DISCORD_SPEAKERS_BY_USERNAME = {
+    'jay2k03': 'James, the CEO',
+    'jauneemiles': 'Jaunee, the Vice President',
+}
 DISCORD_COMMANDS=[
     {'name':'voice','description':'Reply with a voice message','options':[{'name':'message','description':'What to say to the agent','type':3,'required':True}]},
     {'name':'morgan','description':'Ask Morgan, Operations','options':[{'name':'message','description':'What to ask Morgan','type':3,'required':True}]},
@@ -60,6 +83,12 @@ DISCORD_COMMANDS=[
     {'name':'join-voice','description':'Have an agent join a voice channel','options':[{'name':'agent','description':'Which agent joins the call','type':3,'required':True,'choices':[{'name':'Morgan','value':'Morgan'},{'name':'Avery','value':'Avery'},{'name':'Jordan','value':'Jordan'},{'name':'Cameron','value':'Cameron'}]},{'name':'channel','description':'Voice channel to join','type':7,'channel_types':[2],'required':True}]},
     {'name':'leave-voice','description':'Have an agent leave the voice channel','options':[{'name':'agent','description':'Which agent leaves the call','type':3,'required':True,'choices':[{'name':'Morgan','value':'Morgan'},{'name':'Avery','value':'Avery'},{'name':'Jordan','value':'Jordan'},{'name':'Cameron','value':'Cameron'}]}]},
 ]
+
+# /voice messages that address the whole staff at once fan out to
+# every agent. Plain messages never fan out: one message still gets
+# one agent, so a staff-floor chat cannot accidentally spam four
+# replies. A named agent first ("Morgan: ...") wins over everyone.
+EVERYONE_PATTERN = re.compile(r'\b(everyone|everybody|all of you|all agents|whole team|yourselves|each of you)\b', re.I)
 
 class DiscordBridge:
     """One Discord bot on the shared staff codebase.
@@ -74,7 +103,7 @@ class DiscordBridge:
     same voices, same tools — the token is what makes the bot.
     """
     def __init__(self, root, chat, stop, scope=''):
-        self.root=Path(root); self.chat=chat; self.stop=stop; self.scope=scope; self._thread_parents={}
+        self.root=Path(root); self.chat=chat; self.stop=stop; self.scope=scope; self._thread_parents={}; self._seen_message_ids=set()
         self._registered_token=None; self._agent_bridges={}; self._voice_supervisor=None; self._last_spawn=0
 
     def config(self): return dotenv_values(self.root/'.env')
@@ -185,15 +214,16 @@ class DiscordBridge:
         with Path(path).open('rb') as stream:
             self.api('POST','/channels/'+channel+'/messages',token,
                      files={'files[0]':(Path(path).name,stream)},
-                     data={'payload_json':json.dumps({'content':'**'+agent+'** shared a file: '+Path(path).name,'allowed_mentions':{'parse':[]}})})
+                     data={'payload_json':json.dumps({'content':'shared a file: '+Path(path).name,'allowed_mentions':{'parse':[]}})})
     def app_id(self,token):
         return str(self.api('GET','/applications/@me',token).get('id',''))
     def register_commands(self,token=None):
-        """Register the slash-command menu on Morgan's bot application (the command host).
+        """Register the slash-command menu on this agent's bot application.
 
         Bulk PUT replaces that application's whole command list, so it
         runs once per token value (see _maybe_register_commands), not
-        on every gateway reconnect.
+        on every gateway reconnect. Every scoped agent app gets the
+        same menu; the dead shared app gets none.
         """
         token=token or self.token()
         if not token:raise ValueError('Enter a Discord bot token.')
@@ -234,11 +264,28 @@ class DiscordBridge:
         from staff.voice import speak, log_voice_send
         spoken=speak(self.root,agent,answer)
         mp3=self.ogg_to_mp3(spoken['data'])
-        self.post_audio(channel,token,mp3,agent,'**'+agent+'**\n'+answer[:1900])
+        self.post_audio(channel,token,mp3,agent,answer[:1900])
         try:log_voice_send(self.root,agent,'discord-voice-reply',channel,answer,spoken.get('duration_seconds'),provider=spoken.get('provider'))
         except Exception:pass
         return spoken
-    def answer_with_fragment_guard(self,agent,body,request_id,paths):
+    @staticmethod
+    def speaker_for(author):
+        """Resolve a Discord author to a known speaker, or '' when unknown.
+
+        ID wins over username: @jay2k03 is James the CEO and
+        @jauneemiles is Jaunee the VP. Unknown speakers get no
+        identity claim, so agents never invent one.
+        """
+        author = author or {}
+        speaker = DISCORD_SPEAKERS_BY_ID.get(str(author.get('id', '')))
+        if speaker:
+            return speaker
+        for key in (author.get('username', ''), author.get('global_name', '')):
+            speaker = DISCORD_SPEAKERS_BY_USERNAME.get(str(key).lower())
+            if speaker:
+                return speaker
+        return ''
+    def answer_with_fragment_guard(self,agent,body,request_id,paths,speaker=''):
         """Ask for a voice turn, re-asking once when the answer is cut off.
 
         Mirrors the Discord voice flow: a fragment spoken aloud cannot
@@ -246,10 +293,10 @@ class DiscordBridge:
         complete retry, and the original is kept when the retry also
         fragments. Voice turns never run the tool loop.
         """
-        answer=self.chat.ask(agent,body,request_id,source='discord',attachments=paths,no_tools=True)
+        answer=self.chat.ask(agent,body,request_id,source='discord',attachments=paths,no_tools=True,speaker=speaker)
         if is_truncated_reply(answer):
             try:
-                retry=self.chat.ask(agent,body+'\n\n(Your previous reply came out cut off mid-sentence. Please answer again in full, in complete sentences.)',str(uuid.uuid4()),source='discord',attachments=paths,no_tools=True)
+                retry=self.chat.ask(agent,body+'\n\n(Your previous reply came out cut off mid-sentence. Please answer again in full, in complete sentences.)',str(uuid.uuid4()),source='discord',attachments=paths,no_tools=True,speaker=speaker)
             except Exception:
                 retry=''
             if retry and retry.strip() and not is_truncated_reply(retry):
@@ -265,10 +312,85 @@ class DiscordBridge:
         app=self.app_id(token)
         result=self.api('POST','/webhooks/'+app+'/'+str(interaction.get('token','')),token,
                  files={'files[0]':('voice-reply.mp3',io.BytesIO(mp3))},
-                 data={'payload_json':json.dumps({'content':'**'+agent+'**\n'+answer[:1900],'allowed_mentions':{'parse':[]}})})
+                 data={'payload_json':json.dumps({'content':answer[:1900],'allowed_mentions':{'parse':[]}})})
         try:log_voice_send(self.root,agent,'discord-voice-reply',str(interaction.get('channel_id','')),answer,spoken.get('duration_seconds'),provider=spoken.get('provider'))
         except Exception:pass
         return result
+    def _agent_talk_reset(self):
+        """Clear the agent-to-agent cap. Human intervention unblocks.
+
+        v13.8: the old cap blocked a pair for 10 minutes after a
+        spam loop, even when James said 'continue', because the
+        cap window only expired on its own timer. A human message
+        now resets it immediately.
+        """
+        try:
+            self._agent_talk_path().write_text('{}')
+        except OSError:
+            pass
+
+    # v13.8 request-only bot processing: an agent-to-agent message
+    # that asks nothing and requests nothing is a delivery or an
+    # acknowledgement, not a new task. Answering it is what made
+    # Morgan <-> Cameron ping-pong "Thanks / Appreciate it /
+    # Will do / You're welcome / Talk soon" to the 6-exchange cap,
+    # with every turn forwarded so each message appeared twice.
+    _AGENT_REQUEST_PHRASES = (
+        'please', 'can you', 'could you', 'would you', 'do you want',
+        'want me to', 'should i', 'should we', 'need you to',
+        'we need', 'i need', 'please confirm', 'confirm when',
+        'when can you', 'when will you', 'check this', 'review this',
+        'send this', 'send me',
+    )
+
+    def _strip_agent_prefix(self, content):
+        text = (content or '').strip()
+        # Prefix line: "**Sender -> Recipient**" or the old
+        # "**Sender -> **Recipient**" form, then a newline.
+        text = re.sub(r'^\*\*[^\n]*?\u2192[^\n]*?\*\*\s*\n', '', text)
+        return text.strip()
+
+    def _is_agent_request(self, content):
+        body = self._strip_agent_prefix(content).lower()
+        if '?' in body:
+            return True
+        return any(phrase in body for phrase in self._AGENT_REQUEST_PHRASES)
+
+    def _agent_talk_path(self):
+        return Path(self.root) / 'work' / 'discord-agent-talk.json'
+
+    def _agent_talk_allowed(self, sender, recipient):
+        """Agent-to-agent text cap (v13): at most AGENT_TALK_CAP
+        exchanges per agent pair per 10-minute window, so two bots
+        cannot ping-pong forever. Human messages are never capped.
+        Returns True and increments the count, or False at the cap.
+        """
+        try:
+            data = json.loads(self._agent_talk_path().read_text())
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+        key = "-".join(sorted([sender, recipient]))
+        entry = data.get(key) or {}
+        now = time.time()
+        try:
+            fresh = (now - float(entry.get('ts', 0))) < AGENT_TALK_WINDOW_SECONDS
+        except (TypeError, ValueError):
+            fresh = False
+        count = int(entry.get('count', 0)) if fresh else 0
+        if count >= AGENT_TALK_CAP:
+            return False
+        data[key] = {'count': count + 1, 'ts': now}
+        try:
+            self._agent_talk_path().parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._agent_talk_path().with_suffix('.json.tmp')
+            tmp.write_text(json.dumps(data))
+            os.replace(tmp, self._agent_talk_path())
+        except OSError:
+            pass
+        return True
+
     def handle_message(self,data,token):
         """Handle one gateway MESSAGE_CREATE the way run() used to inline.
 
@@ -278,18 +400,90 @@ class DiscordBridge:
         token and the bold agent prefix inside the message.
         """
         author=data.get('author',{})
-        if author.get('bot'):return
+        # v13.8 gateway-replay dedup: the same MESSAGE_CREATE id
+        # must never be answered twice, even if Discord redelivers it.
+        _mid = str(data.get('id', '') or '')
+        if _mid:
+            if _mid in getattr(self, '_seen_message_ids', set()):
+                return
+            self._seen_message_ids.add(_mid)
+            if len(self._seen_message_ids) > 200:
+                self._seen_message_ids = set(list(self._seen_message_ids)[-100:])
+        # v13.8: a human message resets the agent-to-agent cap, so
+        # James saying "continue" actually unblocks the pair.
+        if not author.get('bot'):
+            self._agent_talk_reset()
+        # v13 agent-to-agent text: staff bots are speakers now.
+        # Every other bot is still ignored, a bot never answers its
+        # own message, and the shared (scope='') bridge never
+        # processes bot messages (its token is the retired shared
+        # app, which is also Jordan's app -- ownership would double).
+        _sender_agent = STAFF_BOT_IDS.get(str(author.get('id', ''))) if author.get('bot') else None
+        if author.get('bot'):
+            if _sender_agent is None or self.scope == _sender_agent or not self.scope:
+                return
         content=str(data.get('content','')).strip();channel=str(data.get('channel_id',''))
         attachments=data.get('attachments') or []
         stickers=[str(s.get('name','')).strip() for s in (data.get('sticker_items') or []) if str(s.get('name','')).strip()]
         content=re.sub(r'<:([A-Za-z0-9_]+):\d+>',r':\1:',content)
         if (not content and not attachments and not stickers) or len(content)>4000:return
-        agent,body=self.route_agent(content,channel,default=self.scope or 'Morgan',user_id=str(author.get('id','')))
+        # Staff floor is the general chat: a plain everyone message
+        # there fans out to all four agents, just like /voice with
+        # everyone-language. A named agent first still wins and stays
+        # single, and agent channels / DMs never fan out — in Avery's
+        # channel, "everyone" still means Avery. Fan-out bypasses
+        # route_agent entirely, so it never sets the follower to one
+        # agent for the next message.
+        named_first = self._named_agent(content)[0]
+        staff_id = str(self.config().get('DISCORD_STAFF_CHANNEL_ID', ''))
+        is_staff_floor = bool(staff_id) and (channel == staff_id or str(self._thread_parent(channel) or '') == staff_id)
+        # Only Morgan's bridge owns the staff floor (see
+        # _owns_channel), so only it fans out — a scoped bridge
+        # called directly on a staff-floor message must not.
+        fanout = bool(is_staff_floor and self.scope == 'Morgan' and not named_first and not author.get('bot') and EVERYONE_PATTERN.search(content))
+        if fanout:
+            agent = 'Morgan'
+            body = content
+        else:
+            agent,body=self.route_agent(content,channel,default=self.scope or 'Morgan',user_id=str(author.get('id','')))
         if stickers:body=(body+'\n' if body.strip() else '')+'[User sent sticker(s): '+', '.join(stickers)+']'
+        # v13.3 explicit-address only for bot messages: a staff bot
+        # message is processed ONLY if it is an explicit
+        # agent-to-agent message -- a sender -> recipient prefix
+        # (staff_message / forwarded answer) or a message that
+        # names the recipient agent at the start. System notes,
+        # tool results, join/leave announcements, and no-speech
+        # notes addressed to a human are all ignored, so they
+        # cannot cascade into other agents answering them.
+        if _sender_agent is not None:
+            _low = content.lower()
+            if any(p in _low for p in ("couldn't quite make that out", "could not make out that last bit", "couldn't make that out", "i could not make out")):
+                return
+            _prefix_ok = content.startswith('**' + _sender_agent + ' →')
+            _named = re.match(r'^\s*(Morgan|Avery|Jordan|Cameron)\b\s*[:,]?\s*', content, re.I)
+            _named_ok = bool(_named) and _named.group(1).title() == agent
+            if not (_prefix_ok or _named_ok):
+                return
+            # v13.8: a forwarded answer with no question and no
+            # request is a delivery, not a task. Do not answer it,
+            # do not count it toward the cap, and do not forward it
+            # again. This is what stopped "Thanks / Appreciate it /
+            # Will do" from ping-ponging to the cap.
+            if not self._is_agent_request(content):
+                return
         voice_reply,body=parse_voice_command(body,False)
-        agent_token=self.token(agent) or token
+        agent_token=self.token(agent) or token if not fanout else token
+        # v13: if this is an agent-to-agent message and the pair is
+        # at its cap, close the thread instead of answering again.
+        if _sender_agent is not None and _sender_agent != agent:
+            if not self._agent_talk_allowed(_sender_agent, agent):
+                try:
+                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'Pausing this agent-to-agent thread after '+str(AGENT_TALK_CAP)+' exchanges so it does not loop. James, say the word to continue it.','allowed_mentions':{'parse':[]}})
+                except Exception:
+                    pass
+                return
         if voice_reply and not body.strip() and not attachments:
-            self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'**'+agent+'**\nSend /voice followed by your message and I will reply with a voice message.','allowed_mentions':{'parse':[]}})
+            self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'Send /voice followed by your message and I will reply with a voice message.','allowed_mentions':{'parse':[]}})
             return
         try:
             self.api('POST','/channels/'+channel+'/typing',agent_token)
@@ -305,7 +499,7 @@ class DiscordBridge:
                     from staff.voice import transcribe
                     transcripts.append(transcribe(self.root,path.read_bytes(),path.suffix.lower()))
                 except Exception:
-                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'**'+agent+'**\nI could not transcribe that voice message. Send it again or type it out and I will answer.','allowed_mentions':{'parse':[]}})
+                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'I could not transcribe that voice message. Send it again or type it out and I will answer.','allowed_mentions':{'parse':[]}})
                     return
             if transcripts:
                 voice_reply=True
@@ -313,26 +507,105 @@ class DiscordBridge:
                 body=(body+'\n'+block) if body.strip() else block
             if not body.strip():body='Please describe or analyze the attached files.'
             if skipped:body+='\nNote: the following Discord attachments were not forwarded to the agent: '+'; '.join(skipped)+'.'
+            if fanout:
+                for fan_agent in STAFF:
+                    fan_token = self.token(fan_agent) or token
+                    try:
+                        if voice_reply:
+                            fan_answer=self.answer_with_fragment_guard(fan_agent,body,str(uuid.uuid4()),paths,speaker=self.speaker_for(author))
+                            if not fan_answer.strip():
+                                self.api('POST','/channels/'+channel+'/messages',fan_token,json={'content':'I did not have a reply to speak just now.','allowed_mentions':{'parse':[]}})
+                            else:
+                                try:self.voice_reply(channel,fan_token,fan_agent,fan_answer)
+                                except Exception:
+                                    self.api('POST','/channels/'+channel+'/messages',fan_token,json={'content':fan_answer[:1900],'allowed_mentions':{'parse':[]}})
+                        else:
+                            fan_answer=self.chat.ask(fan_agent,body,str(uuid.uuid4()),source='discord',attachments=paths,speaker=self.speaker_for(author))
+                            fan_answer=self._sanitize_posted_answer(fan_answer)
+                            self.api('POST','/channels/'+channel+'/messages',fan_token,json={'content':fan_answer[:1900],'allowed_mentions':{'parse':[]}})
+                            self._post_link_warnings(channel, fan_token, self._check_storefront_links(fan_answer))
+                            fan_failed=[]
+                            for path in self.resolve_answer_files(fan_answer):
+                                try:self.post_file(channel,fan_token,path,fan_agent)
+                                except Exception:fan_failed.append(Path(path).name)
+                            if fan_failed:
+                                self.api('POST','/channels/'+channel+'/messages',fan_token,json={'content':fan_agent+' could not upload: '+', '.join(fan_failed),'allowed_mentions':{'parse':[]}})
+                    except Exception:
+                        try:self.api('POST','/channels/'+channel+'/messages',fan_token,json={'content':'I hit an error answering that just now.','allowed_mentions':{'parse':[]}})
+                        except Exception:pass
+                state=self.state();state.update({'connected':True,'lastMessageAt':time.strftime('%Y-%m-%dT%H:%M:%S')});self.save(state)
+                return
             if voice_reply:
-                answer=self.answer_with_fragment_guard(agent,body,'discord:'+str(data.get('id','')),paths)
+                answer=self.answer_with_fragment_guard(agent,body,'discord:'+str(data.get('id','')),paths,speaker=self.speaker_for(author))
                 if not answer.strip():
-                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'**'+agent+'**\nI did not have a reply to speak just now. Send your message again and I will answer by voice.','allowed_mentions':{'parse':[]}})
+                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'I did not have a reply to speak just now. Send your message again and I will answer by voice.','allowed_mentions':{'parse':[]}})
                 else:
                     try:self.voice_reply(channel,agent_token,agent,answer)
                     except Exception:
-                        self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'**'+agent+'**\n'+answer[:1900],'allowed_mentions':{'parse':[]}})
+                        self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':answer[:1900],'allowed_mentions':{'parse':[]}})
             else:
-                answer=self.chat.ask(agent,body,'discord:'+str(data.get('id','')),source='discord',attachments=paths)
-                self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'**'+agent+'**\n'+answer[:1900],'allowed_mentions':{'parse':[]}})
+                answer=self.chat.ask(agent,body,'discord:'+str(data.get('id','')),source='discord',attachments=paths,speaker=self.speaker_for(author))
+                answer=self._sanitize_posted_answer(answer)
+                self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':answer[:1900],'allowed_mentions':{'parse':[]}})
+                self._post_link_warnings(channel, agent_token, self._check_storefront_links(answer))
                 failed=[]
                 for path in self.resolve_answer_files(answer):
                     try:self.post_file(channel,agent_token,path,agent)
                     except Exception:failed.append(Path(path).name)
                 if failed:
-                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':'**'+agent+'**\n'+agent+' could not upload: '+', '.join(failed),'allowed_mentions':{'parse':[]}})
+                    self.api('POST','/channels/'+channel+'/messages',agent_token,json={'content':agent+' could not upload: '+', '.join(failed),'allowed_mentions':{'parse':[]}})
+            # v13: an agent-to-agent answer is also forwarded to
+            # the sender agent's private channel, so the sender can
+            # read it and continue -- otherwise the conversation
+            # would be one-way, because a bridge only owns its own
+            # agent's channel and the staff floor.
+            if _sender_agent is not None and _sender_agent != agent:
+                try:
+                    _sender_channel = str(self.config().get('DISCORD_' + _sender_agent.upper() + '_CHANNEL_ID', '')).strip()
+                    if _sender_channel:
+                        self.api('POST','/channels/'+_sender_channel+'/messages',agent_token,json={'content':'**'+agent+' → '+_sender_agent+'**\n'+answer[:1900],'allowed_mentions':{'parse':[]}})
+                except Exception:
+                    pass
             state=self.state();state.update({'connected':True,'lastMessageAt':time.strftime('%Y-%m-%dT%H:%M:%S')});self.save(state)
         except Exception as error:
             state=self.state();state.update({'lastError':str(error)[:180]});self.save(state)
+    def _reply_to_interaction(self, token, data, agent, channel, answer, voice=False):
+        # A Discord interaction followup MUST come from the app that
+        # received the command, so if the requested agent is a
+        # different app, a followup claiming to be that agent is
+        # misattributed: Discord shows the receiving bot as author.
+        # That is how Avery ended up 'sending Morgan's messages'.
+        # When tokens match, the followup is correct and is used,
+        # with no name header (the author already is the agent).
+        # When they differ, the followup is only a short ack from
+        # the receiving bot, and the real answer is posted as a
+        # separate channel message under the correct agent's token.
+        agent_token = self.token(agent) or token
+        if agent_token == token:
+            if voice:
+                try:
+                    self.followup_voice(token, data, agent, answer)
+                    return
+                except Exception:
+                    pass
+            self.followup(token, data, answer[:1900])
+            return
+        try:
+            self.followup(token, data, "Asking " + agent + " — their reply is below.")
+        except Exception:
+            pass
+        try:
+            if voice:
+                self.voice_reply(channel, agent_token, agent, answer)
+            else:
+                self.api('POST', '/channels/' + channel + '/messages', agent_token,
+                         json={'content': answer[:1900], 'allowed_mentions': {'parse': []}})
+        except Exception:
+            try:
+                self.followup(token, data, answer[:1900])
+            except Exception:
+                pass
+
     def handle_interaction(self,data,token):
         """Handle one slash-command interaction: ack fast, answer, follow up.
 
@@ -353,25 +626,65 @@ class DiscordBridge:
             state=self.state();state.update({'lastError':str(error)[:180]});self.save(state);return
         try:
             if cmd=='help':
-                self.followup(token,data,'**Onyx & Ink Staff**\nUse /voice followed by a message for a spoken reply, or /morgan, /avery, /jordan, /cameron to talk to one agent. In an agent channel, plain messages go to that agent; in the staff floor, start with an agent name, like "Avery: ...". Send a voice message in chat and the agent answers by voice. Use /join-voice to bring an agent into a voice channel, /leave-voice to send them out.')
+                self.followup(token,data,'**Onyx & Ink Staff**\nUse /voice followed by a message for a spoken reply, or /morgan, /avery, /jordan, /cameron to talk to one agent. Say everyone, everybody, or yourselves in /voice — like "/voice introduce yourselves" — and all four agents answer, each in their own voice. In an agent channel, plain messages go to that agent; in the staff floor, start with an agent name, like "Avery: ...". Send a voice message in chat and the agent answers by voice. Use /join-voice to bring an agent into a voice channel, /leave-voice to send them out.')
                 return
             agent_map={name.lower():name for name in STAFF}
             if cmd in agent_map:
                 agent=agent_map[cmd];body=str(options.get('message','') or '')
-                answer=self.chat.ask(agent,body,'discord:'+str(data.get('id','')),source='discord',attachments=[])
-                self.followup(token,data,'**'+agent+'**\n'+answer[:1900])
+                answer=self.chat.ask(agent,body,'discord:'+str(data.get('id','')),source='discord',attachments=[],speaker=self.speaker_for(user))
+                self._reply_to_interaction(token,data,agent,channel,answer,voice=False)
                 return
             if cmd=='voice':
                 body=str(options.get('message','') or '')
                 voice_user=(data.get('member') or {}).get('user') or data.get('user') or {}
-                agent,_body=self.route_agent(body,channel,user_id=str(voice_user.get('id','')))
-                answer=self.answer_with_fragment_guard(agent,body,'discord:'+str(data.get('id','')),[])
-                if not answer.strip():
-                    self.followup(token,data,'**'+agent+'**\nI did not have a reply to speak just now. Send your message again and I will answer by voice.')
+                _named_voice, _named_body = self._named_agent(body)
+                if _named_voice:
+                    # Explicit single agent wins over everyone.
+                    agent = _named_voice
+                    answer=self.answer_with_fragment_guard(agent,body,'discord:'+str(data.get('id','')),[],speaker=self.speaker_for(voice_user))
+                    if not answer.strip():
+                        self._reply_to_interaction(token,data,agent,channel,'I did not have a reply to speak just now. Send your message again and I will answer by voice.',voice=False)
+                        return
+                    self._reply_to_interaction(token,data,agent,channel,answer,voice=True)
                     return
-                try:self.followup_voice(token,data,agent,answer)
-                except Exception:
-                    self.followup(token,data,'**'+agent+'**\n'+answer[:1900])
+                if EVERYONE_PATTERN.search(body):
+                    # Fan-out: /voice introduce yourselves, /voice
+                    # everyone, /voice all of you, and so on. Each
+                    # agent answers in turn, in their own voice; one
+                    # agent failing never stops the rest. The first
+                    # reply goes out as the interaction followup, the
+                    # rest as channel voice messages under each
+                    # agent's own token, falling back to a text
+                    # followup when audio fails.
+                    for index, agent in enumerate(STAFF):
+                        try:
+                            answer=self.answer_with_fragment_guard(agent,body,str(uuid.uuid4()),[],speaker=self.speaker_for(voice_user))
+                            if not answer.strip():
+                                self.followup(token,data,'I did not have a reply to speak just now.')
+                                continue
+                            if index == 0:
+                                self._reply_to_interaction(token,data,agent,channel,answer,voice=True)
+                            else:
+                                agent_token=self.config().get('DISCORD_'+agent.upper()+'_BOT_TOKEN') or token
+                                try:self.voice_reply(channel,agent_token,agent,answer)
+                                except Exception:
+                                    self.followup(token,data,answer[:1900])
+                        except Exception:
+                            try:self.followup(token,data,'I hit an error answering that just now.')
+                            except Exception:pass
+                    return
+                if self.scope:
+                    # A /voice invoked on an agent's own app answers as
+                    # that agent. Unscoped (host) /voice keeps the
+                    # topic/follower routing.
+                    agent = self.scope
+                else:
+                    agent,_body=self.route_agent(body,channel,user_id=str(voice_user.get('id','')))
+                answer=self.answer_with_fragment_guard(agent,body,'discord:'+str(data.get('id','')),[],speaker=self.speaker_for(voice_user))
+                if not answer.strip():
+                    self._reply_to_interaction(token,data,agent,channel,'I did not have a reply to speak just now. Send your message again and I will answer by voice.',voice=False)
+                    return
+                self._reply_to_interaction(token,data,agent,channel,answer,voice=True)
                 return
             if cmd in ('join-voice','leave-voice'):
                 agent=str(options.get('agent','') or '').title()
@@ -381,7 +694,7 @@ class DiscordBridge:
                 supervisor=self.voice_supervisor()
                 if cmd=='join-voice':
                     if not self.config().get('DISCORD_'+agent.upper()+'_BOT_TOKEN'):
-                        self.followup(token,data,'**'+agent+'** does not have their own Discord bot token yet. Add it in dashboard Settings → Discord, then try again — a voice call needs the agent to join as themself, not as the shared staff bot.')
+                        self.followup(token,data,agent+' does not have their own Discord bot token yet. Add it in dashboard Settings → Discord, then try again — a voice call needs the agent to join as themself, not as the shared staff bot.')
                         return
                     voice_channel=str(options.get('channel','') or '')
                     guild=str(data.get('guild_id','') or '')
@@ -389,10 +702,10 @@ class DiscordBridge:
                         self.followup(token,data,'Pick a voice channel in this server and try again.')
                         return
                     supervisor.request_join(agent,guild,voice_channel,text_channel=channel)
-                    self.followup(token,data,'**'+agent+'** is joining the voice channel. Say hello when you see them there.')
+                    self.followup(token,data,'Joining '+agent+' to the voice channel. Say hello when you see them there.')
                 else:
                     supervisor.request_leave(agent)
-                    self.followup(token,data,'**'+agent+'** is leaving the voice channel.')
+                    self.followup(token,data,'Sending '+agent+' out of the voice channel.')
                 return
         except Exception as error:
             state=self.state();state.update({'lastError':str(error)[:180]});self.save(state)
@@ -431,13 +744,19 @@ class DiscordBridge:
         token=self.token(sender) or self.token()
         channel=self.channel(recipient,private=bool(recipient)) or self.channel()
         if not self.valid_channel(channel):raise ValueError('Set a valid Discord staff channel ID in Settings.')
-        prefix='**'+sender+'**'
-        if recipient:prefix+=' → **'+recipient+'**'
-        content=(prefix+'\n'+str(text).strip())[:2000]
+        # v13.3: an agent posting as themself needs no name header --
+        # Discord already shows the bot as author. Only an
+        # agent-to-agent message keeps its sender -> recipient prefix.
+        if recipient:
+            prefix='**'+sender+' → '+recipient+'**'
+            content=(prefix+'\n'+str(text).strip())[:2000]
+        else:
+            prefix=''
+            content=str(text).strip()[:2000]
         result=self.api('POST','/channels/'+channel+'/messages',token,json={'content':content,'allowed_mentions':{'parse':[]}})
         for path in files:
             with Path(path).open('rb') as stream:
-                self.api('POST','/channels/'+channel+'/messages',token,files={'files[0]':(Path(path).name,stream)},data={'payload_json':json.dumps({'content':prefix+' shared a file: '+Path(path).name,'allowed_mentions':{'parse':[]}})})
+                self.api('POST','/channels/'+channel+'/messages',token,files={'files[0]':(Path(path).name,stream)},data={'payload_json':json.dumps({'content':(prefix+' shared a file: ' if prefix else 'shared a file: ')+Path(path).name,'allowed_mentions':{'parse':[]}})})
         return {'result':'Discord '+('private staff message' if recipient else 'staff-floor message')+' posted'+(' with '+str(len(files))+' file(s).' if files else '.'),'channel':channel,'message_id':str(result.get('id',''))}
     def project_thread(self, project, briefing):
         """Create a stable project discussion thread in the staff floor when allowed."""
@@ -449,7 +768,7 @@ class DiscordBridge:
         channel=self.channel()
         if not self.valid_channel(channel):return None
         token=self.token('Morgan') or self.token()
-        message=self.api('POST','/channels/'+channel+'/messages',token,json={'content':'**Morgan · Project workspace**\n'+project+'\n'+briefing[:1200],'allowed_mentions':{'parse':[]}})
+        message=self.api('POST','/channels/'+channel+'/messages',token,json={'content':'Project workspace\n'+project+'\n'+briefing[:1200],'allowed_mentions':{'parse':[]}})
         try:
             thread=self.api('POST','/channels/'+channel+'/messages/'+str(message['id'])+'/threads',token,json={'name':project[:90],'auto_archive_duration':1440})
             items[project]=str(thread['id']);path.write_text(json.dumps(items));path.chmod(0o600);return items[project]
@@ -459,7 +778,7 @@ class DiscordBridge:
         if not self.valid_channel(channel):raise ValueError('Set a Discord daily brief channel ID or staff channel ID.')
         token=self.token('Morgan') or self.token()
         old=cfg.get('DISCORD_STAFF_CHANNEL_ID','');
-        result=self.api('POST','/channels/'+channel+'/messages',token,json={'content':'**Morgan · Daily brief**\n'+text[:1900],'allowed_mentions':{'parse':[]}})
+        result=self.api('POST','/channels/'+channel+'/messages',token,json={'content':'Daily brief\n'+text[:1900],'allowed_mentions':{'parse':[]}})
         return result
     def create_poll(self, channel, token, question, answers, duration_hours=24):
         """Post a native Discord poll. Answers: 2-10 short options."""
@@ -572,15 +891,66 @@ class DiscordBridge:
                     return self.scope == 'Morgan'
         return self.scope == 'Morgan' and bool(cfg.get('DISCORD_MORGAN_BOT_TOKEN'))
 
+    def _staff_floor_owner(self, data):
+        """Which agent owns one staff-floor message, or None if it is not one.
+
+        The staff floor is the general chat for ALL agents: a message
+        addressed to Avery, or about a design topic, is owned by
+        Avery's bridge, not always Morgan's — Morgan's bridge only
+        owns fan-out messages, ambiguous messages, and messages for
+        an agent with no token (the fallback). This is pure routing:
+        it never sets the follower, so every bridge computes the
+        same owner for the same message.
+        """
+        channel = str(data.get('channel_id', ''))
+        if not data.get('guild_id'):
+            return None
+        staff_id = str(self.config().get('DISCORD_STAFF_CHANNEL_ID', ''))
+        if not staff_id:
+            return None
+        parent = self._thread_parent(channel)
+        if channel != staff_id and str(parent or '') != staff_id:
+            return None
+        content = str(data.get('content', '') or '')
+        named_agent, _body = self._named_agent(content)
+        if named_agent:
+            return named_agent
+        if EVERYONE_PATTERN.search(content):
+            return 'Morgan'
+        # v13.5: a genuine follow-up stays with the last agent,
+        # even if it mentions another agent's keyword ("preview"
+        # = Jordan in "So I visited the link you provided...").
+        # A fresh topic request still routes by topic.
+        followed = self._follower_get(channel, str((data.get('author') or {}).get('id', '')))
+        if followed and self._is_followup(content):
+            return followed
+        winner = self._topic_winner(content)
+        if winner:
+            return winner
+        if followed:
+            return followed
+        return 'Morgan'
+
     def owns_message(self, data):
+        owner = self._staff_floor_owner(data)
+        if owner is not None:
+            if self.scope == owner:
+                return True
+            # Fallback: an agent with no token cannot own its own
+            # messages, so Morgan handles them (with the agent prefix).
+            if self.scope == 'Morgan' and not self.config().get('DISCORD_' + owner.upper() + '_BOT_TOKEN'):
+                return True
+            return False
         return self._owns_channel(data.get('channel_id', ''), data.get('guild_id'))
 
     # Conversation follower: staff-floor (and other shared-channel) messages
-    # that name no agent are routed by topic, and otherwise stay with the
-    # agent this user last talked to in that channel. Word-boundary
+    # that name no agent: a genuine follow-up stays with the agent
+    # this user last talked to in that channel (1-hour); a fresh
+    # topic request routes by topic, then sets the follower.
+    # Word-boundary
     # patterns only, so "artwork" never trips Morgan's "work" and
     # "website" never trips Jordan's "site". A tie, or no hit at all,
-    # falls through to the follower, then to the default (Morgan).
+    # falls through to the default (Morgan).
     TOPIC_KEYWORDS = {
         'Cameron': [r'\brefund\b', r'\bprivacy\b', r'\blegal\b',
                      r'\bpolic(?:y|ies)\b', r'\bcontract\b', r'\bcompliance\b',
@@ -603,6 +973,114 @@ class DiscordBridge:
                    r'\bworking\b', r'\bwork\b'],
     }
     FOLLOWER_TTL_SECONDS = 3600
+
+    # v13.5: a message can address an agent after a filler word --
+    # "Also Cameron, ...", "Hey Morgan, ...", "Thanks Avery, ..." --
+    # which the old start-only named check missed. "Also Cameron
+    # I need those policies" was therefore not treated as named,
+    # and went to Morgan instead of Cameron.
+    _NAMED_FILLER = r'(?:also|hey|hi|hello|thanks|thank\s+you|so|ok|okay|and|but|well|please)\b\s*,?\s*'
+
+    def _named_agent(self, message):
+        """Return (agent, body_after_name) if message addresses an agent.
+
+        Agent name at the very start, or after one filler word.
+        Returns (None, message) otherwise. 'So I visited...' does
+        not match, because 'I' is not an agent name.
+        """
+        hit = re.match(r'^\s*(?:' + self._NAMED_FILLER + r')?(Morgan|Avery|Jordan|Cameron)\b\s*[:,]?\s*', message, re.I)
+        if not hit:
+            return None, message
+        return hit.group(1).title(), message[hit.end():]
+
+    # v13.5 follow-up markers: a message that continues the last
+    # agent's answer, rather than starting a new topic. Used to let
+    # the follower beat topic routing ONLY for genuine follow-ups,
+    # so a fresh topic request ("How is the site?") still routes
+    # by topic to a different agent.
+    _FOLLOWUP_START = r'^\s*(so|and|but|also|just|well|ok|okay|yeah|yes|no|anyway|actually|then|still|hmm|wait)\b'
+    _FOLLOWUP_PHRASES = [
+        'you provided', 'you sent', 'you said', 'you mentioned',
+        'you gave', 'you shared', 'your link', 'your last',
+        'last message', 'that link', 'the link you', 'visited',
+        'clicked', 'takes me', 'takes you', 'goes to', 'redirect',
+        "didn't work", "doesn't work", 'not working', 'tried that',
+        'tried it', 'same problem', 'what about',
+    ]
+
+    def _is_followup(self, message):
+        low = (message or '').lower()
+        if re.search(self._FOLLOWUP_START, low):
+            return True
+        return any(phrase in low for phrase in self._FOLLOWUP_PHRASES)
+
+    # v13.6 phantom-work safety net: a storefront policy link
+    # that actually returns the homepage is a fallback, not the
+    # page claimed. Cloudflare Pages serves index.html for unknown
+    # paths, so /legal on preview returns the homepage title
+    # "Gifts, Made Personal" with product images, not legal text.
+    # Only policy-path URLs are checked, so ordinary product /
+    # homepage links are never flagged.
+    _STOREFRONT_HOSTS = ('preview.onyx-and-ink-site.pages.dev', 'onyxandink.org')
+    _POLICY_PATH_WORDS = ('legal', 'privacy', 'terms', 'refund', 'return', 'shipping')
+
+    def _check_storefront_links(self, answer, fetcher=None):
+        """Return storefront policy URLs in answer that return the homepage.
+
+        fetcher(url) -> object with .status_code and .text, for tests.
+        A fetch error means unknown, never failed, so a DNS outage
+        cannot produce a false warning.
+        """
+        failed = []
+        for url in re.findall(r'https?://[^\s`\]\)]+', answer or ''):
+            try:
+                parts = url.split('/')
+                host = parts[2].lower() if len(parts) > 2 else ''
+                path = '/'.join(parts[3:]).split('?')[0].split('#')[0].lower()
+            except Exception:
+                continue
+            if host not in self._STOREFRONT_HOSTS:
+                continue
+            if not any(word in path for word in self._POLICY_PATH_WORDS):
+                continue
+            if path in ('', 'index.html'):
+                continue
+            try:
+                resp = fetcher(url) if fetcher else requests.get(url, timeout=10, headers={'User-Agent': 'OnyxAndInkStaff/1.0'})
+                text = getattr(resp, 'text', '') or ''
+                status = getattr(resp, 'status_code', 0)
+            except Exception:
+                continue
+            if status == 200 and 'Gifts, Made Personal' in text and 'Privacy Policy' not in text and 'Terms of Service' not in text and 'Refund Policy' not in text:
+                failed.append(url)
+        return failed
+
+    def _post_link_warnings(self, channel, agent_token, failed):
+        for url in failed:
+            try:
+                self.api('POST', '/channels/' + channel + '/messages', agent_token, json={'content': 'Verification check: ' + url + ' currently returns the homepage, not a policy page, so it is not live there yet.', 'allowed_mentions': {'parse': []}})
+            except Exception:
+                pass
+
+    # v13.7 final guard: never post a raw JSON tool-call object
+    # as an agent answer. If ask() sanitizing somehow missed it,
+    # unwrap {"answer": ...} or replace the JSON with a plain-text
+    # fallback, so James never sees {"tool": ...} again.
+    def _sanitize_posted_answer(self, answer):
+        stripped = (answer or '').strip()
+        if not stripped.startswith('{'):
+            return answer
+        try:
+            cmd = json.loads(re.sub(r'^```(?:json)?\s*|\s*```$', '', stripped))
+        except ValueError:
+            return answer
+        if not isinstance(cmd, dict):
+            return answer
+        if 'answer' in cmd:
+            return str(cmd['answer'])
+        if cmd.get('tool') or cmd.get('action'):
+            return 'Sorry, that answer came back in the wrong format (a tool call instead of a reply), so I am not posting it as-is. Please ask again and I will answer in plain text.'
+        return answer
 
     def _follower_path(self):
         return Path(self.root) / 'work' / 'discord-follower.json'
@@ -661,16 +1139,22 @@ class DiscordBridge:
         cfg=self.config()
         for agent in STAFF:
             if str(cfg.get('DISCORD_'+agent.upper()+'_CHANNEL_ID',''))==str(channel_id):return agent, message
-        hit=re.match(r'^\s*(Morgan|Avery|Jordan|Cameron)\b\s*[:,]?\s*',message,re.I)
-        if hit:
-            agent=hit[1].title()
-            self._follower_set(channel_id,user_id,agent)
-            return agent,message[hit.end():]
+        named_agent, named_body = self._named_agent(message)
+        if named_agent:
+            self._follower_set(channel_id,user_id,named_agent)
+            return named_agent, named_body
+        # v13.5: a genuine follow-up stays with the last agent,
+        # even if it mentions another agent's keyword. A fresh
+        # topic request still routes by topic, then sets the
+        # follower to the new agent.
+        followed=self._follower_get(channel_id,user_id)
+        if followed and self._is_followup(message):
+            self._follower_set(channel_id,user_id,followed)
+            return followed,message
         winner=self._topic_winner(message)
         if winner:
             self._follower_set(channel_id,user_id,winner)
             return winner,message
-        followed=self._follower_get(channel_id,user_id)
         if followed:
             self._follower_set(channel_id,user_id,followed)
             return followed,message
@@ -695,12 +1179,23 @@ class DiscordBridge:
             factory(target=bridge.run,daemon=True).start()
             self._agent_bridges[agent]=bridge
     def voice_supervisor(self):
-        """Lazily start the voice-call supervisor thread (command host bridge only)."""
+        """Lazily start the shared voice-call supervisor (one per process).
+
+        Shared, not per-bridge: a session joined via /join-voice on
+        one agent's app must be visible to /leave-voice on another,
+        and the supervisor itself is designed for N agents on one
+        loop. Instance assignment still overrides this in tests.
+        """
         if self._voice_supervisor is not None:return self._voice_supervisor
+        shared = getattr(type(self), '_shared_voice_supervisor', None)
+        if shared is not None:
+            self._voice_supervisor = shared
+            return shared
         from staff.discord_voice import DiscordVoiceSupervisor
         supervisor=DiscordVoiceSupervisor(self.root,self.chat,self.stop)
         supervisor.start()
         self._voice_supervisor=supervisor
+        type(self)._shared_voice_supervisor=supervisor
         return supervisor
     def run(self):
         """Gateway intake keeps Discord usable from this local Windows dashboard."""
@@ -713,7 +1208,7 @@ class DiscordBridge:
                 self._spawn_missing_agent_bridges()
             if not self.enabled():continue
             token=self.gateway_token()
-            if self.scope=='Morgan':
+            if self.scope:
                 self._maybe_register_commands(token)
             try:
                 ws=websocket.create_connection('wss://gateway.discord.gg/?v=10&encoding=json',timeout=15)

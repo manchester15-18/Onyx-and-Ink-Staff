@@ -13,6 +13,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import wave
 from io import BytesIO
@@ -23,7 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from staff.discord_bridge import DiscordBridge, DISCORD_COMMANDS
 from staff.discord_voice import (
-    TurnTracker, VoiceSession, downmix_pcm48_stereo_to_16k_mono, pcm_to_wav)
+    TurnTracker, VoiceSession, downmix_pcm48_stereo_to_16k_mono, pcm_to_wav,
+    resample_pcm48_to_16k_wav, slice_raw_for_turn, voice_speaker_for)
 
 STAFF_CHANNEL = '111111111111111111'
 AVERY_CHANNEL = '222222222222222222'
@@ -38,9 +40,9 @@ class FakeChat:
         self.answers = list(answers)
         self.calls = []
 
-    def ask(self, agent, body, request_id, source='discord', attachments=None, no_tools=False):
+    def ask(self, agent, body, request_id, source='discord', attachments=None, no_tools=False, speaker=''):
         self.calls.append({'agent': agent, 'body': body, 'request_id': request_id,
-                           'source': source, 'attachments': attachments, 'no_tools': no_tools})
+                           'source': source, 'attachments': attachments, 'no_tools': no_tools, 'speaker': speaker})
         return self.answers[min(len(self.calls) - 1, len(self.answers) - 1)]
 
 
@@ -155,6 +157,28 @@ class AudioHelperTests(unittest.TestCase):
             self.assertEqual(wav.getsampwidth(), 2)
             self.assertEqual(wav.getnframes(), 16000)
 
+    def test_resample_raw48_to_16k_wav(self):
+        import math, struct, wave, io
+        samples = []
+        for i in range(48000):
+            v = int(12000 * math.sin(2 * math.pi * 440 * i / 48000))
+            samples += [v, v]
+        raw = struct.pack('<%dh' % len(samples), *samples)
+        wav_bytes = resample_pcm48_to_16k_wav(raw)
+        self.assertIsNotNone(wav_bytes)
+        with wave.open(io.BytesIO(wav_bytes), 'rb') as wav:
+            self.assertEqual(wav.getframerate(), 16000)
+            self.assertEqual(wav.getnchannels(), 1)
+            self.assertEqual(wav.getnframes(), 16000)
+
+    def test_slice_raw_for_turn_matches_turn_length(self):
+        raw = bytes(range(256)) * 100
+        turn_len = 640
+        sliced = slice_raw_for_turn(raw, turn_len)
+        self.assertEqual(len(sliced), turn_len * 6)
+        self.assertEqual(sliced, raw[-turn_len * 6:])
+        self.assertIsNone(slice_raw_for_turn(b'\x00' * 100, turn_len))
+
 
 class VoiceMessageTests(unittest.TestCase):
     def _voice_message(self):
@@ -217,13 +241,45 @@ class MultiBotTests(unittest.TestCase):
             self.assertTrue(morgan.owns_message(_message(AVERY_CHANNEL, 'Hi')))
             self.assertFalse(shared.owns_message(_message(AVERY_CHANNEL, 'Hi')))
 
+    def test_staff_floor_topic_message_owned_by_topic_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp, morgan_token=True)
+            morgan = CapturingBridge(root, FakeChat([]), scope='Morgan')
+            avery = CapturingBridge(root, FakeChat([]), scope='Avery')
+            msg = _message(STAFF_CHANNEL, 'Make a tumbler wrap mockup')
+            self.assertTrue(avery.owns_message(msg))
+            self.assertFalse(morgan.owns_message(msg))
+
+    def test_staff_floor_fanout_owned_by_morgan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp, morgan_token=True)
+            morgan = CapturingBridge(root, FakeChat([]), scope='Morgan')
+            avery = CapturingBridge(root, FakeChat([]), scope='Avery')
+            msg = _message(STAFF_CHANNEL, 'Hey everyone, introduce yourselves')
+            self.assertTrue(morgan.owns_message(msg))
+            self.assertFalse(avery.owns_message(msg))
+
+    def test_staff_floor_falls_back_to_morgan_without_topic_agent_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp, morgan_token=True)
+            morgan = CapturingBridge(root, FakeChat([]), scope='Morgan')
+            # Cameron has no token in the test env, so Morgan owns
+            # Cameron-topic staff-floor messages as a fallback.
+            self.assertTrue(morgan.owns_message(_message(STAFF_CHANNEL, 'Refund policy done?')))
+
     def test_scoped_bridge_defaults_routing_to_itself(self):
+        # Separate roots: the follower file is per-root, and sharing one
+        # root across bridges would leak the first bridge's last agent
+        # into the second bridge's routing, which is not how live
+        # ownership works (run() gates handle_message by owns_message).
         with tempfile.TemporaryDirectory() as tmp:
             root = _root_with_env(tmp)
             chat = FakeChat(['Hello back.'])
             bridge = CapturingBridge(root, chat, scope='Avery')
             bridge.handle_message(_message(STAFF_CHANNEL, 'Hello everyone'), SHARED_TOKEN)
             self.assertEqual(chat.calls[0]['agent'], 'Avery')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
             shared_chat = FakeChat(['Hello back.'])
             shared = CapturingBridge(root, shared_chat)
             shared.handle_message(_message(STAFF_CHANNEL, 'Hello everyone'), SHARED_TOKEN)
@@ -278,7 +334,7 @@ class VoiceCallCommandTests(unittest.TestCase):
                 {'name': 'channel', 'value': VOICE_CHANNEL}]), SHARED_TOKEN)
             self.assertEqual(supervisor.joins, [('Avery', '777777777777777777', VOICE_CHANNEL, STAFF_CHANNEL)])
             followups = [c for c in bridge.calls if c['path'].startswith('/webhooks/999/')]
-            self.assertIn('is joining', followups[-1]['json']['content'])
+            self.assertIn('Joining Avery', followups[-1]['json']['content'])
             bridge.handle_interaction(self._interaction('leave-voice', [
                 {'name': 'agent', 'value': 'Avery'}]), SHARED_TOKEN)
             self.assertEqual(supervisor.leaves, ['Avery'])
@@ -476,17 +532,97 @@ class ConversationFollowerTests(unittest.TestCase):
             agent, _body = bridge.route_agent('Check the artwork', STAFF_CHANNEL, user_id='u1')
             self.assertEqual(agent, 'Avery')
 
-    def test_follower_keeps_last_agent_then_topic_overrides(self):
+    def test_follower_beats_topic(self):
+        # v13.5 audit: Cameron answered, then a follow-up mentioning
+        # "preview" (a Jordan keyword) went to Jordan, who had no
+        # context. Follower now beats topic; topic only fires with
+        # no fresh follower.
         with tempfile.TemporaryDirectory() as tmp:
             bridge, _root = self._bridge(tmp)
             agent, _body = bridge.route_agent('Refund policy done?', STAFF_CHANNEL, user_id='u1')
             self.assertEqual(agent, 'Cameron')
             agent, _body = bridge.route_agent('And the shipping?', STAFF_CHANNEL, user_id='u1')
             self.assertEqual(agent, 'Cameron')
+            agent, _body = bridge.route_agent('So I visited the link you provided and it just takes me to the preview homepage', STAFF_CHANNEL, user_id='u1')
+            self.assertEqual(agent, 'Cameron')
+            agent, _body = bridge.route_agent('Thanks', STAFF_CHANNEL, user_id='u1')
+            self.assertEqual(agent, 'Cameron')
+
+    def test_fresh_topic_still_switches_agent(self):
+        # v13.5: follower beats topic ONLY for a genuine follow-up.
+        # A fresh topic request, with no follow-up marker, still
+        # switches to the topic agent.
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _root = self._bridge(tmp)
+            agent, _body = bridge.route_agent('Refund policy done?', STAFF_CHANNEL, user_id='u1')
+            self.assertEqual(agent, 'Cameron')
             agent, _body = bridge.route_agent('How is the site?', STAFF_CHANNEL, user_id='u1')
             self.assertEqual(agent, 'Jordan')
             agent, _body = bridge.route_agent('Thanks', STAFF_CHANNEL, user_id='u1')
             self.assertEqual(agent, 'Jordan')
+
+    def test_policy_and_link_questions_need_tools(self):
+        # v13.6 phantom-work fix: policy / live / link questions
+        # must go through the tool loop, not the fast LLM-only path.
+        from staff.agent_chat import AgentChat
+        self.assertTrue(AgentChat.needs_tools('Just getting those policies to me'))
+        self.assertTrue(AgentChat.needs_tools('Refund policy done?'))
+        self.assertTrue(AgentChat.needs_tools('So I visited the link you provided and it just takes me to the preview homepage'))
+        self.assertFalse(AgentChat.needs_tools('Thanks'))
+
+    def test_storefront_policy_link_returning_homepage_is_flagged(self):
+        # v13.6: /legal returning the homepage title is a fallback,
+        # not the page claimed. A real policy page, a non-policy
+        # link, and a fetch error are not flagged.
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _root = self._bridge(tmp)
+            class Resp:
+                def __init__(self, status, text):
+                    self.status_code = status
+                    self.text = text
+            def fetcher(url):
+                if 'legal' in url:
+                    return Resp(200, '<title>Onyx & Ink | Gifts, Made Personal</title> homepage hero')
+                if 'privacy' in url:
+                    return Resp(200, '<h1>Privacy Policy</h1> policy text')
+                raise RuntimeError('dns down')
+            failed = bridge._check_storefront_links(
+                'See https://preview.onyx-and-ink-site.pages.dev/legal and '
+                'https://preview.onyx-and-ink-site.pages.dev/privacy and '
+                'https://example.com/legal and '
+                'https://preview.onyx-and-ink-site.pages.dev/refund',
+                fetcher=fetcher)
+            self.assertIn('https://preview.onyx-and-ink-site.pages.dev/legal', failed)
+            self.assertNotIn('https://preview.onyx-and-ink-site.pages.dev/privacy', failed)
+            self.assertNotIn('https://example.com/legal', failed)
+            # refund fetch error = unknown, not failed
+            self.assertNotIn('https://preview.onyx-and-ink-site.pages.dev/refund', failed)
+
+    def test_tool_json_is_normalized_and_never_posted_raw(self):
+        # v13.7: Morgan posted {"tool": "project_context", ...}
+        # verbatim in #morgan instead of answering.
+        from staff.agent_chat import AgentChat
+        cmd = AgentChat.normalize_tool_command({'tool': 'project_context', 'project_name': 'Nov 1 Site Launch', 'aspect': 'full'})
+        self.assertEqual(cmd, {'action': 'project_context', 'arguments': {'project_name': 'Nov 1 Site Launch', 'aspect': 'full'}})
+        self.assertEqual(AgentChat.normalize_tool_command({'action': 'project_context', 'arguments': {}}), {'action': 'project_context', 'arguments': {}})
+        self.assertTrue(AgentChat.needs_tools('Morgan has everyone completed what they need for the site launch tomorrow'))
+        self.assertTrue(AgentChat.needs_tools('Tell me about the project'))
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _root = self._bridge(tmp)
+            self.assertEqual(bridge._sanitize_posted_answer('{"tool": "project_context", "project_name": "Nov 1 Site Launch", "aspect": "full"}'),
+                             'Sorry, that answer came back in the wrong format (a tool call instead of a reply), so I am not posting it as-is. Please ask again and I will answer in plain text.')
+            self.assertEqual(bridge._sanitize_posted_answer('{"answer": "On track for launch."}'), 'On track for launch.')
+            self.assertEqual(bridge._sanitize_posted_answer('On track for launch.'), 'On track for launch.')
+
+    def test_filler_named_agent_routes_to_that_agent(self):
+        # "Also Cameron, ..." was not treated as named before v13.5.
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _root = self._bridge(tmp)
+            agent, body = bridge.route_agent('Also Cameron, I need those policies to make sure they align correctly', STAFF_CHANNEL, user_id='u1')
+            self.assertEqual(agent, 'Cameron')
+            self.assertEqual(body, 'I need those policies to make sure they align correctly')
+            agent, _body = bridge.route_agent('So I visited the link', STAFF_CHANNEL, user_id='u1')
+            self.assertEqual(agent, 'Cameron')
 
     def test_follower_expires(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -499,6 +635,8 @@ class ConversationFollowerTests(unittest.TestCase):
             follower.write_text(json.dumps(data))
             agent, _body = bridge.route_agent('Thanks', STAFF_CHANNEL, user_id='u1')
             self.assertEqual(agent, 'Morgan')
+            agent, _body = bridge.route_agent('How is the site?', STAFF_CHANNEL, user_id='u1')
+            self.assertEqual(agent, 'Jordan')
 
     def test_voice_command_routes_by_its_message_text(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -511,5 +649,273 @@ class ConversationFollowerTests(unittest.TestCase):
                 'member': {'user': {'id': 'u1'}},
             }
             with patch('staff.voice.speak', side_effect=_speak_stub):
-                bridge.handle_interaction(data)
+                bridge.handle_interaction(data, SHARED_TOKEN)
             self.assertEqual(bridge.chat.calls[0]['agent'], 'Cameron')
+
+
+    def test_agent_request_only_blocks_acknowledgement_loop(self):
+        # v13.8: Morgan <-> Cameron "Thanks / Appreciate it /
+        # Will do / You're welcome / Talk soon" ping-ponged to
+        # the cap, with every turn forwarded so each message
+        # appeared twice. Acknowledgements are not requests.
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge, _root = self._bridge(tmp)
+            for msg in [
+                '**Cameron → Morgan**\nThe shared doc is ready with all four policies for James and Jaunee to review.',
+                '**Morgan → Cameron**\nThanks, Cameron — I will make sure James and Jaunee get eyes on it today.',
+                '**Cameron → Morgan**\nAppreciate it, Morgan. Let me know if anything comes up.',
+                '**Morgan → Cameron**\nWill do. Thanks for getting those polished.',
+                '**Cameron → Morgan**\nYou are welcome. Good luck with the launch.',
+                '**Morgan → Cameron**\nThanks, Cameron. Talk soon.',
+            ]:
+                self.assertFalse(bridge._is_agent_request(msg), msg)
+            for msg in [
+                '**Morgan → Cameron**\nJames needs the site policies finalized before tomorrow launch. Please confirm when they are ready.',
+                '**Cameron → Morgan**\nShared doc ready — do you want me to email it to James?',
+                '**Morgan → Cameron**\nWe need the Privacy Policy finished.',
+                '**Cameron → Morgan**\nCan you check this draft?',
+            ]:
+                self.assertTrue(bridge._is_agent_request(msg), msg)
+            self.assertEqual(bridge._strip_agent_prefix('**Morgan → **Cameron**\nHello'), 'Hello')
+
+    def test_human_message_resets_agent_talk_cap_and_replay_is_deduped(self):
+        # v13.8: cap blocked a pair for 10 minutes even after James
+        # said continue, and a redelivered MESSAGE_CREATE could
+        # be answered twice.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hello back.']), scope='Morgan')
+            # Fill the cap file, then a human message resets it.
+            talk = Path(root) / 'work' / 'discord-agent-talk.json'
+            talk.write_text('{"Cameron-Morgan": {"count": 6, "ts": 9999999999}}')
+            bridge.handle_message(_message(STAFF_CHANNEL, 'Hello'), SHARED_TOKEN)
+            self.assertEqual(__import__('json').loads(talk.read_text()), {})
+            calls_after_first = len(bridge.calls)
+            self.assertGreater(calls_after_first, 0)
+            # Same message id again: deduped, no new api calls.
+            bridge.handle_message(_message(STAFF_CHANNEL, 'Hello'), SHARED_TOKEN)
+            self.assertEqual(len(bridge.calls), calls_after_first)
+
+class DiscordIdentityTests(unittest.TestCase):
+    """@jay2k03 is James the CEO, @jauneemiles is Jaunee the VP."""
+
+    def test_speaker_for_by_id_and_username(self):
+        bridge = DiscordBridge.__new__(DiscordBridge)
+        self.assertEqual(bridge.speaker_for({'id': '810500798655102976', 'username': 'someone'}), 'James, the CEO')
+        self.assertEqual(bridge.speaker_for({'id': '1563607455810715681', 'username': 'someone'}), 'Jaunee, the Vice President')
+        self.assertEqual(bridge.speaker_for({'id': '999', 'username': 'JAY2K03'}), 'James, the CEO')
+        self.assertEqual(bridge.speaker_for({'id': '999', 'username': 'JauneeMiles'}), 'Jaunee, the Vice President')
+        self.assertEqual(bridge.speaker_for({'id': '999', 'username': 'stranger'}), '')
+
+    def test_voice_speaker_for_matches_bridge_mapping(self):
+        self.assertEqual(voice_speaker_for('810500798655102976'), 'James, the CEO')
+        self.assertEqual(voice_speaker_for('1563607455810715681'), 'Jaunee, the Vice President')
+        self.assertEqual(voice_speaker_for('', 'jay2k03'), 'James, the CEO')
+        self.assertEqual(voice_speaker_for('999'), '')
+
+
+class PerAgentCommandsTests(unittest.TestCase):
+    """Every agent app gets slash commands, not just Morgan's."""
+
+    def _voice_interaction(self, message):
+        return {'type': 2, 'id': '777', 'token': 'tok',
+                'data': {'name': 'voice', 'options': [{'name': 'message', 'value': message}]},
+                'channel_id': STAFF_CHANNEL,
+                'member': {'user': {'id': 'u1', 'bot': False}}}
+
+    def test_scoped_voice_answers_as_scope_not_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Refund policy is ready.']), scope='Avery')
+            with patch('staff.voice.speak', side_effect=_speak_stub):
+                bridge.handle_interaction(self._voice_interaction('Refund policy done?'), AVERY_TOKEN)
+            self.assertEqual(bridge.chat.calls[0]['agent'], 'Avery')
+
+    def test_scoped_voice_name_prefix_wins_over_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Refund policy is ready.']), scope='Avery')
+            with patch('staff.voice.speak', side_effect=_speak_stub):
+                bridge.handle_interaction(self._voice_interaction('Cameron: refund policy done?'), AVERY_TOKEN)
+            self.assertEqual(bridge.chat.calls[0]['agent'], 'Cameron')
+
+    def test_scoped_bridge_registers_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat([]), scope='Avery')
+            bridge._maybe_register_commands(AVERY_TOKEN)
+            puts = [c for c in bridge.calls if c['method'] == 'PUT']
+            self.assertEqual(len(puts), 1)
+            self.assertEqual(puts[0]['path'], '/applications/999/commands')
+            self.assertEqual([c['name'] for c in puts[0]['json']], ['voice', 'morgan', 'avery', 'jordan', 'cameron', 'help', 'join-voice', 'leave-voice'])
+
+    def test_voice_supervisor_is_shared_across_bridges(self):
+        from staff.discord_bridge import DiscordBridge as _DB
+        fake = object()
+        old = getattr(_DB, '_shared_voice_supervisor', None)
+        try:
+            _DB._shared_voice_supervisor = fake
+            with tempfile.TemporaryDirectory() as tmp:
+                root = _root_with_env(tmp)
+                morgan = CapturingBridge(root, FakeChat([]), scope='Morgan')
+                avery = CapturingBridge(root, FakeChat([]), scope='Avery')
+                self.assertIs(morgan.voice_supervisor(), fake)
+                self.assertIs(avery.voice_supervisor(), fake)
+        finally:
+            _DB._shared_voice_supervisor = old
+
+
+class VoiceEveryoneTests(unittest.TestCase):
+    """ /voice with everyone-language fans out; /voice Morgan stays single."""
+
+    def test_voice_everyone_fans_out_to_all_four(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Morgan.', 'Hi, I am Avery.', 'Hi, I am Jordan.', 'Hi, I am Cameron.']), scope='Morgan')
+            with patch('staff.voice.speak', side_effect=_speak_stub):
+                bridge.handle_interaction(self._voice('introduce yourselves'), SHARED_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Morgan', 'Avery', 'Jordan', 'Cameron'])
+            request_ids = [c['request_id'] for c in bridge.chat.calls]
+            self.assertEqual(len(set(request_ids)), 4)
+            # Regression: AgentChat.ask only accepts a UUID or
+            # discord:<digits> -- a suffixed id like discord:<id>:morgan
+            # fails validation and makes every fan-out agent error.
+            for request_id in request_ids:
+                self.assertRegex(request_id, r'^(?:[a-f0-9-]{36}|discord:\d+)$')
+            followups = [c for c in bridge.calls if c['method'] == 'POST' and '/webhooks/' in c['path']]
+            self.assertEqual(len(followups), 4)
+
+    def test_voice_everyone_word_variants(self):
+        for message in ('everyone, what is the launch status?', 'everybody, introduce yourselves', 'all of you, say hello'):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = _root_with_env(tmp)
+                bridge = CapturingBridge(root, FakeChat(['Hi, I am Morgan.', 'Hi, I am Avery.', 'Hi, I am Jordan.', 'Hi, I am Cameron.']), scope='Morgan')
+                with patch('staff.voice.speak', side_effect=_speak_stub):
+                    bridge.handle_interaction(self._voice(message), SHARED_TOKEN)
+                self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Morgan', 'Avery', 'Jordan', 'Cameron'], message)
+
+    def test_voice_named_agent_stays_single_even_with_everyone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Morgan.']), scope='Avery')
+            with patch('staff.voice.speak', side_effect=_speak_stub):
+                bridge.handle_interaction(self._voice('Morgan: introduce yourselves to everyone'), AVERY_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Morgan'])
+
+    def test_voice_singular_introduce_yourself_does_not_fan_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Avery.']), scope='Avery')
+            with patch('staff.voice.speak', side_effect=_speak_stub):
+                bridge.handle_interaction(self._voice('introduce yourself'), AVERY_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Avery'])
+
+    def _voice(self, message):
+        return {'type': 2, 'id': '777', 'token': 'tok',
+                'data': {'name': 'voice', 'options': [{'name': 'message', 'value': message}]},
+                'channel_id': STAFF_CHANNEL,
+                'member': {'user': {'id': 'u1', 'bot': False}}}
+
+
+class VoiceJoinGreetingTests(unittest.TestCase):
+    """Joining a voice call must greet, not sit silent until a turn."""
+
+    def test_join_greets_and_logs(self):
+        import asyncio
+        from staff.discord_voice import DiscordVoiceSupervisor
+        played = []
+        logged = []
+
+        class FakeSession:
+            def __init__(self, supervisor, agent, guild_id, channel_id, text_channel):
+                self.supervisor = supervisor
+                self.root = supervisor.root
+                self.agent = agent
+                self.loop = asyncio.get_running_loop()
+                self.channel_id = channel_id
+
+            async def start(self):
+                pass
+
+            async def start_live(self):
+                return False
+
+            def _debug(self, kind, data=None):
+                pass
+
+            def log(self, kind, text, provider=None):
+                logged.append((kind, text))
+
+            async def _play(self, data):
+                played.append(data)
+
+            def _post_text(self, text):
+                pass
+
+        async def run_case(tmp):
+            supervisor = DiscordVoiceSupervisor(Path(tmp), FakeChat([]), None)
+            supervisor.loop = asyncio.get_running_loop()
+            with patch('staff.discord_voice.VoiceSession', FakeSession), \
+                    patch('staff.voice.speak', return_value={'data': b'OggS-greet'}):
+                await supervisor._do_join('Morgan', '777', VOICE_CHANNEL, STAFF_CHANNEL)
+            return supervisor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            supervisor = asyncio.run(run_case(tmp))
+        self.assertIn('Morgan', supervisor.sessions)
+        self.assertEqual(played, [b'OggS-greet'])
+        self.assertTrue(any(kind == 'discord-call-join' for kind, _ in logged))
+
+
+class StaffFloorEveryoneTests(unittest.TestCase):
+    """Plain everyone messages in the staff floor (general chat) fan out."""
+
+    def test_staff_floor_everyone_fans_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Morgan.', 'Hi, I am Avery.', 'Hi, I am Jordan.', 'Hi, I am Cameron.']), scope='Morgan')
+            bridge.handle_message(_message(STAFF_CHANNEL, 'Hey everyone, introduce yourselves'), SHARED_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Morgan', 'Avery', 'Jordan', 'Cameron'])
+            posts = [c for c in bridge.calls if c['method'] == 'POST' and '/channels/' in c['path'] and '/messages' in c['path']]
+            self.assertEqual(len(posts), 4)
+            for request_id in [c['request_id'] for c in bridge.chat.calls]:
+                self.assertRegex(request_id, r'^(?:[a-f0-9-]{36}|discord:\d+)$')
+
+    def test_agent_channel_everyone_stays_single(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Avery.']), scope='Avery')
+            bridge.handle_message(_message(AVERY_CHANNEL, 'Hey everyone, introduce yourselves'), AVERY_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Avery'])
+
+    def test_staff_floor_named_agent_stays_single(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Morgan.']), scope='Morgan')
+            bridge.handle_message(_message(STAFF_CHANNEL, 'Morgan: tell everyone about the launch'), SHARED_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Morgan'])
+
+    def test_staff_floor_singular_stays_single(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            bridge = CapturingBridge(root, FakeChat(['Hi, I am Morgan.']), scope='Morgan')
+            bridge.handle_message(_message(STAFF_CHANNEL, 'introduce yourself'), SHARED_TOKEN)
+            self.assertEqual([c['agent'] for c in bridge.chat.calls], ['Morgan'])
+
+    def test_handle_message_passes_speaker_to_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            chat = FakeChat(['Hi James.'])
+            bridge = CapturingBridge(root, chat, scope='Morgan')
+            msg = _message(STAFF_CHANNEL, 'Hello')
+            msg['author'] = {'id': '810500798655102976', 'username': 'jay2k03', 'bot': False}
+            bridge.handle_message(msg, SHARED_TOKEN)
+            self.assertEqual(chat.calls[0]['speaker'], 'James, the CEO')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _root_with_env(tmp)
+            chat = FakeChat(['Hi Jaunee.'])
+            bridge = CapturingBridge(root, chat, scope='Morgan')
+            msg = _message(STAFF_CHANNEL, 'Hello')
+            msg['author'] = {'id': '1563607455810715681', 'username': 'jauneemiles', 'bot': False}
+            bridge.handle_message(msg, SHARED_TOKEN)
+            self.assertEqual(chat.calls[0]['speaker'], 'Jaunee, the Vice President')

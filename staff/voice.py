@@ -203,7 +203,17 @@ def _gemini_api_key(root):
 
 
 def _gemini_synthesize_chunk(root, voice_id, text):
-    """One Gemini TTS chunk. Returns (wav_bytes, duration_seconds)."""
+    """One Gemini TTS chunk. Returns (wav_bytes, duration_seconds).
+
+    v13.2: try flash-lite-tts FIRST, then flash-tts. The old code
+    used flash-tts only, and on this project's free tier that model
+    returns 429 quickly -- speak() then silently fell back to
+    MeloTTS, which is the "old voice" James heard on greetings and
+    /voice messages, while live cascade replies (which already used
+    flash-lite streaming) sounded like the designed voice. Lite has
+    a far larger free quota, so the designed voice now survives
+    far longer before any MeloTTS fallback.
+    """
     key = _gemini_api_key(root)
     if not key:
         raise RuntimeError('Gemini API key is not configured.')
@@ -214,29 +224,36 @@ def _gemini_synthesize_chunk(root, voice_id, text):
             'speechConfig': {'voiceConfig': {'voice': voice_id}},
         },
     }).encode()
-    req = urllib.request.Request(
-        'https://generativelanguage.googleapis.com/v1beta/models/'
-        'gemini-3.8-flash-tts:generateContent',
-        data=body,
-        headers={'Content-Type': 'application/json', 'x-goog-api-key': key},
-        method='POST')
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            payload = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        raise RuntimeError('Gemini voice synthesis failed (HTTP %s).' % e.code)
-    except Exception as e:  # noqa: BLE001 - surfaced as a fallback trigger
-        raise RuntimeError('Gemini voice synthesis failed: %s' % type(e).__name__)
-    parts = ((payload.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
-    blob = next((p.get('inlineData') for p in parts if p.get('inlineData')), None)
-    if not blob or not blob.get('data'):
-        raise RuntimeError('Gemini voice synthesis returned no audio.')
-    wav = base64.b64decode(blob['data'])
-    if wav[:4] != b'RIFF':
-        raise RuntimeError('Gemini voice synthesis returned non-WAV audio.')
-    with wave.open(io.BytesIO(wav)) as clip:
-        duration = clip.getnframes() / clip.getframerate()
-    return wav, duration
+    last_error = None
+    for model in ('gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'):
+        req = urllib.request.Request(
+            'https://generativelanguage.googleapis.com/v1beta/models/'
+            + model + ':generateContent',
+            data=body,
+            headers={'Content-Type': 'application/json', 'x-goog-api-key': key,
+                     'User-Agent': 'OnyxAndInkStaff/1.0'},
+            method='POST')
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                payload = json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            last_error = RuntimeError('Gemini voice synthesis failed (HTTP %s).' % e.code)
+            if e.code in (404, 429):
+                continue
+            raise last_error
+        except Exception as e:  # noqa: BLE001 - surfaced as a fallback trigger
+            raise RuntimeError('Gemini voice synthesis failed: %s' % type(e).__name__)
+        parts = ((payload.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
+        blob = next((p.get('inlineData') for p in parts if p.get('inlineData')), None)
+        if not blob or not blob.get('data'):
+            raise RuntimeError('Gemini voice synthesis returned no audio.')
+        wav = base64.b64decode(blob['data'])
+        if wav[:4] != b'RIFF':
+            raise RuntimeError('Gemini voice synthesis returned non-WAV audio.')
+        with wave.open(io.BytesIO(wav)) as clip:
+            duration = clip.getnframes() / clip.getframerate()
+        return wav, duration
+    raise last_error or RuntimeError('Gemini voice synthesis failed.')
 
 
 def _speak_gemini(root, agent, chunks, voice_id, profile):
@@ -298,7 +315,7 @@ def speak(root, agent, text):
 
 
 def _to_wav(audio_bytes, suffix):
-    """Normalize any voice/audio upload to 16 kHz mono WAV for Whisper."""
+    """Normalize any voice/audio upload to 16 kHz mono WAV for transcription."""
     import shutil
     import subprocess
     import tempfile
@@ -318,15 +335,70 @@ def _to_wav(audio_bytes, suffix):
         return dst.read_bytes()
 
 
-def transcribe(root, audio_bytes, suffix='.ogg'):
-    """Transcribe a Discord voice/audio message via Cloudflare Whisper."""
+def _transcribe_gemini(root, wav):
+    """Transcribe WAV via Gemini audio understanding (primary STT).
+
+    Gemini is instructed to output ONLY the spoken words, and to say
+    [no speech] instead of inventing text. A no-speech result raises
+    ValueError, which callers treat as "could not make out" -- never
+    as a hallucinated transcript.
+    """
+    key = _gemini_api_key(root)
+    if not key:
+        raise RuntimeError('Gemini API key is not configured.')
+    # v12 STT: gemini-3.5-flash-lite at MINIMAL measured 1.23 s vs
+    # 2.71 s for gemini-3.8-flash on the same live turn WAV, with
+    # an identical correct transcript. Fallback is 3.8-flash at LOW.
+    _prompt = 'Transcribe the spoken English in this audio exactly. Output ONLY the spoken words, nothing else. No emojis, no invented words, no commentary. If there is no clear speech, output exactly: [no speech]'
+    last_error = None
+    for model, thinking in (('gemini-3.5-flash-lite', 'MINIMAL'), ('gemini-3.8-flash', 'LOW'), ('gemini-2.5-flash', None)):
+        _gens = [{'temperature': 0, 'maxOutputTokens': 256, 'thinkingConfig': {'thinkingLevel': thinking}}] if thinking else [{'temperature': 0, 'maxOutputTokens': 256}]
+        if thinking:
+            _gens.append({'temperature': 0, 'maxOutputTokens': 256})
+        payload = None
+        for _gen in _gens:
+            body = json.dumps({
+                'contents': [{'parts': [
+                    {'text': _prompt},
+                    {'inlineData': {'mimeType': 'audio/wav', 'data': base64.b64encode(wav).decode()}},
+                ]}],
+                'generationConfig': _gen,
+            }).encode()
+            req = urllib.request.Request(
+                'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent',
+                data=body, headers={'Content-Type': 'application/json', 'x-goog-api-key': key},
+                method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    payload = json.loads(resp.read())
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    last_error = RuntimeError('Gemini transcription model not found: ' + model)
+                    payload = None
+                    break
+                if e.code == 400 and _gen is not _gens[-1]:
+                    continue
+                raise RuntimeError('Gemini transcription failed (HTTP %s).' % e.code)
+        if payload is None:
+            continue
+        parts = ((payload.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
+        text = ''.join(part.get('text', '') for part in parts).strip()
+        if not text or text == '[no speech]' or not any(ch.isalnum() for ch in text):
+            raise ValueError('No speech detected in that voice message.')
+        return text
+    raise last_error or RuntimeError('Gemini transcription failed.')
+
+
+def _transcribe_whisper(root, wav):
+    """Legacy Cloudflare Whisper transcription -- fallback only.
+
+    Only used when Gemini errors (network / key / rate limit). A
+    Gemini no-speech result never falls back here, because Whisper
+    is the engine that invents "Thank you for watching" on noise.
+    """
     import requests
     from dotenv import dotenv_values
-    if not audio_bytes or len(audio_bytes) > 10_000_000:
-        raise ValueError('Voice messages must be 10 MB or smaller.')
-    wav = _to_wav(audio_bytes, suffix if suffix.startswith('.') else '.ogg')
-    if len(wav) > 2_000_000:
-        raise ValueError('Voice message is too long to transcribe; keep it under about a minute.')
     cfg = dotenv_values(Path(root) / '.env')
     account = cfg.get('CLOUDFLARE_ACCOUNT_ID', '')
     token = cfg.get('CLOUDFLARE_API_TOKEN', '')
@@ -344,3 +416,22 @@ def transcribe(root, audio_bytes, suffix='.ogg'):
     if not text:
         raise ValueError('No speech detected in that voice message.')
     return text
+
+
+def transcribe(root, audio_bytes, suffix='.ogg'):
+    """Transcribe a Discord voice/audio message via Gemini (primary).
+
+    Whisper is only a fallback when Gemini errors outright; it is
+    never used to override a Gemini no-speech result.
+    """
+    if not audio_bytes or len(audio_bytes) > 10_000_000:
+        raise ValueError('Voice messages must be 10 MB or smaller.')
+    wav = _to_wav(audio_bytes, suffix if suffix.startswith('.') else '.ogg')
+    if len(wav) > 2_000_000:
+        raise ValueError('Voice message is too long to transcribe; keep it under about a minute.')
+    try:
+        return _transcribe_gemini(root, wav)
+    except ValueError:
+        raise
+    except Exception:
+        return _transcribe_whisper(root, wav)

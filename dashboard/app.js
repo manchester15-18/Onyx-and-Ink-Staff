@@ -16,7 +16,7 @@ function requestId(){
 if($('loginForm')){
   on('loginForm','submit',async e=>{e.preventDefault();
     const button=$('loginForm').querySelector('button[type="submit"]');button.disabled=true;$('loginNotice').textContent='Signing in…';
-    try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('loginPassword').value})});
+    try{const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('loginUsername').value,password:$('loginPassword').value})});
       const d=await r.json();if(r.ok)location.reload();else $('loginNotice').textContent=d.error||'Sign-in failed. Please try again.'}
     catch{$('loginNotice').textContent='Unable to reach the dashboard. Check your connection and try again.'}
     finally{button.disabled=false}});
@@ -96,7 +96,7 @@ function attention(){const items=[],bad=S.activity.filter(isBad).length,drafts=S
 /* ---------- rendering ---------- */
 function render(){
   $('connection').textContent='Connected locally';
-  const hour=hourET();$('greeting').textContent=(hour<12?'Good morning':hour<18?'Good afternoon':'Good evening')+', James.';
+  const hour=hourET();const who=(S&&S.user&&S.user.name)||'James';$('greeting').textContent=(hour<12?'Good morning':hour<18?'Good afternoon':'Good evening')+', '+who+'.';
   if(document.activeElement!==$('cleanupDays'))$('cleanupDays').value=String(S.cleanupDays??30);
   $('mode').textContent={off:'Off',draft:'Draft',send:'Live'}[S.mode]||S.mode;
   $('modeNote').textContent=S.internalMode==='send'?'Staff + CEO automatic · outside mail follows this mode':'All mail follows this mode';

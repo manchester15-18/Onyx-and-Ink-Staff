@@ -180,22 +180,75 @@ def assignment_output_valid(value):
     return not bool(re.match(r'(?is)^\s*(?:Thought|Action)\s*:',raw)) and bool(raw.strip())
 
 
+def _is_degenerate_report(cleaned):
+    """True when a standardised report carries no usable substance.
+
+    Mirrors the substance measure in staff_handoff.qc_report: section
+    headings, bare section names and "None recorded" placeholders do not
+    count. A report with zero substantive bullets and under 150 chars of
+    substance is not a deliverable, it is a degenerate model turn (a title
+    echo, or a "Final Answer" extraction that kept only the title). The
+    reasoning-leak head check mirrors qc_report as well. Such output must
+    retry in-cycle, not publish and then escalate to a CEO packet.
+    """
+    body = str(cleaned or "")
+    head = body[:800].lower()
+    if "the user wants me to" in head or "let me analyze" in head:
+        return True
+    substantive = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lowered = stripped.lower()
+        if lowered in ("none recorded", "none", "no work completed yet",
+                       "no work completed", "not recorded"):
+            continue
+        if lowered.startswith("- none recorded") or lowered.startswith("- none"):
+            continue
+        if lowered in ("deliverable", "summary", "work completed",
+                       "assumptions and risks", "next actions",
+                       "open decision", "decisions needed"):
+            continue
+        substantive.append(stripped)
+    bullets = [line for line in substantive
+               if line.startswith("- ") and len(line) > 12]
+    return len(bullets) == 0 and sum(len(line) for line in substantive) < 150
+
+
 def finalize_assignment_report(path,agent,value=None):
-    """Publish only a finished report; discard leaked model drafting text."""
+    """Publish only a finished report; discard leaked model drafting text.
+
+    Degenerate model output (a title echo, or a "Final Answer" extraction
+    that kept only the title) standardises into an all-"None recorded"
+    template. Publishing that template makes QC escalate to a CEO decision
+    packet on every cycle, and the correction task's result never lands in
+    the file, so the packet loop never ends (Nov 1, 2026 loop fix). Treat
+    such output as unfinished instead: write the Needs Retry stub and
+    return False, so the task is released for a fresh in-cycle retry and
+    QC (which skips Needs Retry stubs) does not packet on a model failure.
+    Genuinely thin content that still carries substance keeps the normal
+    path, so real content gaps still reach QC and the CEO.
+    """
     path=Path(path);raw=str(getattr(value,'raw',value) or '') if value is not None else (path.read_text() if path.exists() else '')
     final=re.search(r'(?is)\bFinal Answer\s*:\s*(.+)$',raw)
     if final:raw=final.group(1)
     invalid=bool(re.match(r'(?is)^\s*(?:Thought|Action)\s*:',raw))
-    if invalid or not raw.strip():
-        cleaned=(f'# {agent} Assignment Needs Retry\n\n**Status**\n'
+    retry_stub=(f'# {agent} Assignment Needs Retry\n\n**Status**\n'
                  '- The unfinished model drafting text was discarded and was not published as a staff report.\n\n'
                  '**Next Action**\n- This assignment will be retried automatically during authorized working hours.')
+    if invalid or not raw.strip():
+        cleaned=retry_stub
+        ok=False
     else:
         cleaned=standardize_staff_report(agent+' Department Update',enforce_department_ownership(raw),agent)
         cleaned=re.sub(r'(?i)\bcampaign cycle\b','campaign',cleaned)
         cleaned=re.sub(r'(?i)\bwork cycle\b','assignment',cleaned)
+        ok=not _is_degenerate_report(cleaned)
+        if not ok:
+            cleaned=retry_stub
     path.write_text(cleaned.rstrip()+'\n');path.chmod(0o600)
-    return not invalid and bool(raw.strip())
+    return ok
 
 
 class WorkProgress:

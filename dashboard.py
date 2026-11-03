@@ -213,7 +213,7 @@ def _discord_agent_state(name):
     return {'connected':bool(state.get('connected')),'lastError':str(state.get('lastError',''))[:120]}
 
 
-def snapshot():
+def snapshot(handler=None):
     config=dotenv_values(ROOT/'.env')
     activity=[]
     outbox=ROOT/'work'/'email-outbox'
@@ -272,7 +272,7 @@ def snapshot():
     return {'modelSettings':model_settings,'modelRouting':routing_status(config),'cleanupDays':InboxState(ROOT).days(),'artifacts':artifacts,'actions':tools.recent(),'integrations':{'workspace':workspace_status(),'cloudflare':bool(config.get('CLOUDFLARE_API_TOKEN') and config.get('CLOUDFLARE_ACCOUNT_ID')),'freePlan':config.get('CLOUDFLARE_FREE_PLAN_CONFIRMED')=='true','cloudflareTest':provider_status('cloudflare'),'tavily':bool(config.get('TAVILY_API_KEY')),'tavilyTest':provider_status('tavily'),'square':bool(config.get('SQUARE_ACCESS_TOKEN')),'squareEnvironment':config.get('SQUARE_ENVIRONMENT','sandbox'),'cloudflarePagesProject':config.get('CLOUDFLARE_PAGES_PROJECT','')},'mode':config.get('STAFF_EMAIL_MODE','off'),'internalMode':config.get('STAFF_INTERNAL_EMAIL_MODE','draft'),'monitor':monitor_active(),'managed':bool(monitor_active()),'enabled':desired(),'autonomy':AUTONOMY.status(),'workStatus':work_status,'staffTasks':staff_task_status(ROOT),
         'authorized':(ROOT/'work'/'google-mail-token.json').exists(),'agents':[{'name':n,'role':r,'email':config.get(k,'')} for n,r,k in STAFF],'businessWebsite':config.get('BUSINESS_WEBSITE','https://onyxandink.org'),'importantCc':config.get('IMPORTANT_CC_EMAIL',''),
         'signatures':signature_settings(ROOT,addresses,website),
-        'wifi':{'enabled':True if CLOUD_MODE else bool(ACCESS.settings().get('enabled')),'url':PUBLIC_ORIGIN if CLOUD_MODE else next(('https://'+host+':8766' for host in ACCESS.settings().get('hosts',[]) if host not in ('localhost','127.0.0.1')),''),'cloud':CLOUD_MODE},'discord':{'configured':bool(config.get('DISCORD_BOT_TOKEN') or any(config.get('DISCORD_'+n.upper()+'_BOT_TOKEN') for n,_,_ in STAFF)),'enabled':str(config.get('DISCORD_ENABLED','')).lower()=='true','guild':config.get('DISCORD_GUILD_ID',''),'staffChannel':config.get('DISCORD_STAFF_CHANNEL_ID',''),'requestsChannel':config.get('DISCORD_AGENT_REQUESTS_CHANNEL_ID',''),'dailyBriefChannel':config.get('DISCORD_DAILY_BRIEF_CHANNEL_ID',''),'agents':{name:{'channel':config.get('DISCORD_'+name.upper()+'_CHANNEL_ID',''),'configured':bool(config.get('DISCORD_'+name.upper()+'_BOT_TOKEN')),'connected':(st:=_discord_agent_state(name))['connected'],'lastError':st['lastError']} for name,_,_ in STAFF},'state':DISCORD.state()},'activity':activity,'processed':processed,'reports':reports,'reportProjects':project_list,'projectOverviews':project_overviews,'activeReportProject':next((item['id'] for item in project_list if item['active']),''),'token':TOKEN,'mailboxes':[{'name':'all','label':'All inboxes','email':''},{'name':'Shared','label':'Shared inbox','email':config.get('GOOGLE_MAIL_USER','')},{'name':'Owner','label':'James · CEO','email':config.get('OWNER_EMAIL','')},{'name':'Jaunee','label':'Jaunee · Vice President','email':config.get('IMPORTANT_CC_EMAIL','')},*[{'name':n,'label':n+' · '+r,'email':config.get(k,'')} for n,r,k in STAFF]]}
+        'wifi':{'enabled':True if CLOUD_MODE else bool(ACCESS.settings().get('enabled')),'url':PUBLIC_ORIGIN if CLOUD_MODE else next(('https://'+host+':8766' for host in ACCESS.settings().get('hosts',[]) if host not in ('localhost','127.0.0.1')),''),'cloud':CLOUD_MODE},'discord':{'configured':bool(config.get('DISCORD_BOT_TOKEN') or any(config.get('DISCORD_'+n.upper()+'_BOT_TOKEN') for n,_,_ in STAFF)),'enabled':str(config.get('DISCORD_ENABLED','')).lower()=='true','guild':config.get('DISCORD_GUILD_ID',''),'staffChannel':config.get('DISCORD_STAFF_CHANNEL_ID',''),'requestsChannel':config.get('DISCORD_AGENT_REQUESTS_CHANNEL_ID',''),'dailyBriefChannel':config.get('DISCORD_DAILY_BRIEF_CHANNEL_ID',''),'agents':{name:{'channel':config.get('DISCORD_'+name.upper()+'_CHANNEL_ID',''),'configured':bool(config.get('DISCORD_'+name.upper()+'_BOT_TOKEN')),'connected':(st:=_discord_agent_state(name))['connected'],'lastError':st['lastError']} for name,_,_ in STAFF},'state':DISCORD.state()},'activity':activity,'processed':processed,'reports':reports,'reportProjects':project_list,'projectOverviews':project_overviews,'activeReportProject':next((item['id'] for item in project_list if item['active']),''),'token':TOKEN,'user':{'name':(ACCESS.session_user(handler) if handler else 'James') or 'James'},'mailboxes':[{'name':'all','label':'All inboxes','email':''},{'name':'Shared','label':'Shared inbox','email':config.get('GOOGLE_MAIL_USER','')},{'name':'Owner','label':'James · CEO','email':config.get('OWNER_EMAIL','')},{'name':'Jaunee','label':'Jaunee · Vice President','email':config.get('IMPORTANT_CC_EMAIL','')},*[{'name':n,'label':n+' · '+r,'email':config.get(k,'')} for n,r,k in STAFF]]}
 
 
 def outbox_file(identifier):
@@ -363,7 +363,7 @@ class Handler(BaseHTTPRequestHandler):
         elif not ACCESS.authenticated(self):
             if path.startswith('/api/'):return self.reply(401,{'error':'Sign in to the dashboard.'})
             return self.reply(200,(ROOT/'dashboard'/'login.html').read_bytes(),'text/html; charset=utf-8')
-        if path=='/api/status':return self.reply(200,snapshot())
+        if path=='/api/status':return self.reply(200,snapshot(self))
         if path=='/api/live-terminal':return self.reply(200,live_terminal())
         if path=='/api/attachment':
             try:
@@ -407,8 +407,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 length=int(self.headers.get('Content-Length','0'))
                 if length<0 or length>2048:raise ValueError()
-                data=json.loads(self.rfile.read(length));session=ACCESS.login(str(data.get('password','')),self.client_address[0])
-                if not session:return self.reply(401,{'error':'Incorrect password or too many attempts. Try again later.'})
+                data=json.loads(self.rfile.read(length));session=ACCESS.login(str(data.get('username','')),str(data.get('password','')),self.client_address[0])
+                if not session:return self.reply(401,{'error':'Incorrect username or password, or too many attempts. Try again later.'})
                 secure='; Secure' if isinstance(self.connection,ssl.SSLSocket) or CLOUD_MODE else ''
                 self.send_response(200);self.send_header('Set-Cookie','onyx_session='+session+'; Path=/; HttpOnly'+secure+'; SameSite=Strict; Max-Age=43200');self.send_header('Content-Type','application/json');self.send_header('Content-Length','11');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'{"ok":true}');return
             except Exception:return self.reply(400,{'error':'Invalid login.'})

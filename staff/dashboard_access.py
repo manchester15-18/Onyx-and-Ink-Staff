@@ -13,6 +13,15 @@ from http.cookies import SimpleCookie
 from urllib.parse import urlparse
 
 class Access:
+    # Dashboard sign-in accounts. Both use the SAME existing
+    # dashboard password verifier (work/wifi-access.json) -- no new
+    # password is set here, and no password value is stored here.
+    # Usernames are emails, matched case-insensitively.
+    ACCOUNTS = {
+        'jameswallace080503@gmail.com': 'James',
+        'jauneemiles@gmail.com': 'Jaunee',
+    }
+
     def __init__(self,root):
         self.root=Path(root);self.path=self.root/'work'/'wifi-access.json';self.sessions={};self.failures={}
         self.cloud_mode=os.environ.get('ONYX_CLOUD_MODE','').lower() in ('1','true','yes')
@@ -52,20 +61,39 @@ class Access:
         return (host in {'localhost:8765','127.0.0.1:8765'}
                 and handler.headers.get('Origin','')=='http://'+host
                 and self.authenticated(handler))
-    def authenticated(self,handler):
-        if not self.require_login and handler.client_address[0] in ('127.0.0.1','::1') and not isinstance(handler.connection,ssl.SSLSocket):return True
+    def _session_entry(self,handler):
         cookie=SimpleCookie()
         try:cookie.load(handler.headers.get('Cookie',''));value=cookie.get('onyx_session')
-        except Exception:return False
-        return bool(value and self.sessions.get(value.value,0)>time.monotonic())
-    def login(self,password,ip):
+        except Exception:return None
+        if not value:return None
+        entry=self.sessions.get(value.value)
+        if isinstance(entry,tuple):return entry
+        if isinstance(entry,(int,float)):return (entry,'')
+        return None
+    def session_user(self,handler):
+        entry=self._session_entry(handler)
+        if not entry or entry[0]<=time.monotonic():return ''
+        return entry[1]
+    def authenticated(self,handler):
+        if not self.require_login and handler.client_address[0] in ('127.0.0.1','::1') and not isinstance(handler.connection,ssl.SSLSocket):return True
+        entry=self._session_entry(handler)
+        return bool(entry and entry[0]>time.monotonic())
+    def login(self,username,password=None,ip=''):
+        # Backward compatibility: the old password-only form
+        # login(password, ip) still works, with James as the display
+        # name. New callers use login(username, password, ip).
+        if password is not None and not ip and '.' in str(password):
+            ip=password;password=username;username=''
         failures=self.failures.get(ip,[]);failures=[t for t in failures if time.monotonic()-t<600]
         if len(failures)>=10:return None
+        display=self.ACCOUNTS.get(str(username or '').strip().lower()) if username else 'James'
         cfg=self.settings()
+        if not display:
+            failures.append(time.monotonic());self.failures[ip]=failures;return None
         derived=hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(cfg.get('salt','')),300000).hex()
         if not cfg.get('hash') or not hmac.compare_digest(derived,cfg['hash']):
             failures.append(time.monotonic());self.failures[ip]=failures;return None
-        token=secrets.token_urlsafe(32);self.sessions[token]=time.monotonic()+12*3600;self.failures.pop(ip,None);return token
+        token=secrets.token_urlsafe(32);self.sessions[token]=(time.monotonic()+12*3600,display);self.failures.pop(ip,None);return token
     def hosts(self):
         public=urlparse(os.environ.get('ONYX_PUBLIC_ORIGIN',''))
         cloud={public.netloc} if public.netloc else set()

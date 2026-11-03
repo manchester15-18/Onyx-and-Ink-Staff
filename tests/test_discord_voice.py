@@ -32,9 +32,9 @@ class FakeChat:
         self.answers = list(answers)
         self.calls = []
 
-    def ask(self, agent, body, request_id, source='discord', attachments=None, no_tools=False):
+    def ask(self, agent, body, request_id, source='discord', attachments=None, no_tools=False, speaker=''):
         self.calls.append({'agent': agent, 'body': body, 'request_id': request_id,
-                           'source': source, 'no_tools': no_tools})
+                           'source': source, 'no_tools': no_tools, 'speaker': speaker})
         return self.answers[min(len(self.calls) - 1, len(self.answers) - 1)]
 
 
@@ -113,8 +113,8 @@ class DiscordVoiceMessageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = _root_with_env(tmp)
             bridge, chat = self._bridge(root, ['Hello back.'])
-            bridge.handle_message(_message(AVERY_CHANNEL, 'A status update'), SHARED_TOKEN)
-            bridge.handle_message(_message(STAFF_CHANNEL, 'Hello everyone'), SHARED_TOKEN)
+            bridge.handle_message(_message(AVERY_CHANNEL, 'A status update', message_id='556'), SHARED_TOKEN)
+            bridge.handle_message(_message(STAFF_CHANNEL, 'Hello everyone', message_id='557'), SHARED_TOKEN)
         self.assertEqual(chat.calls[0]['agent'], 'Avery')
         self.assertEqual(chat.calls[1]['agent'], 'Morgan')
         typing = [c for c in bridge.calls if c['path'].endswith('/typing')]
@@ -153,9 +153,14 @@ class DiscordInteractionTests(unittest.TestCase):
         self.assertEqual(ack[0]['json'], {'type': 5})
         self.assertEqual(len(chat.calls), 1)
         self.assertEqual(chat.calls[0]['agent'], 'Avery')
+        # v13.3: /voice on the shared app asks Avery, whose own token
+        # differs, so the followup is only an ack and the voice reply
+        # is posted as a channel message under Avery's own token.
         followups = [c for c in bridge.calls if c['path'].startswith('/webhooks/999/')]
         self.assertEqual(len(followups), 1)
-        self.assertTrue(followups[0]['files'])
+        self.assertFalse(followups[0]['files'])
+        channel_voice = [c for c in bridge.calls if c['path'].startswith('/channels/') and c['files']]
+        self.assertEqual(len(channel_voice), 1)
         self.assertEqual(records[-1]['kind'], 'discord-voice-reply')
 
     def test_agent_slash_command_routes_to_that_agent_as_text(self):
