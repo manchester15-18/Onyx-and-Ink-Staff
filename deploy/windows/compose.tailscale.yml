@@ -46,6 +46,8 @@ services:
     image: onyx-and-ink-staff:latest
     network_mode: "service:tailscale"
     restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
     depends_on:
       - tailscale
     env_file:
@@ -68,5 +70,68 @@ services:
       start_period: 45s
       retries: 3
 
+  # OpenWebUI — chat UI for LLMs, added Nov 6, 2026 (James).
+  # Shares the tailscale network namespace like the dashboard, so it is
+  # reachable ONLY via the tailnet at http://100.117.203.73:8080 — no host
+  # port is published. Backend is the free-only proxy below (port 8011),
+  # which forwards to OpenRouter and strips every paid model — James's
+  # standing rule is ALWAYS FREE MODELS ONLY. The key comes from the
+  # project-root .env via env_file as OPENROUTER_API_KEY; compose
+  # interpolation does NOT see it (the compose file lives in
+  # deploy/windows, so the project .env is not on compose's interpolation
+  # path), so the entrypoint maps it to OPENAI_API_KEY at container start
+  # ($$ escapes compose interpolation). Ollama is disabled (no local
+  # models on this PC). Data persists in the open-webui volume (accounts,
+  # chats, settings).
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    network_mode: "service:tailscale"
+    restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
+    depends_on:
+      - tailscale
+      - free-proxy
+    env_file:
+      - ../../.env
+    environment:
+      - PORT=8080
+      - ENABLE_OPENAI_API=true
+      - OPENAI_API_BASE_URL=http://127.0.0.1:8011/v1
+      - ENABLE_OLLAMA_API=false
+    entrypoint: ["sh", "-c", "export OPENAI_API_KEY=$$OPENROUTER_API_KEY; exec bash /app/backend/start.sh"]
+    volumes:
+      - open-webui:/app/backend/data
+
+  # Free-only proxy — sits between OpenWebUI and OpenRouter (Nov 6, 2026).
+  # /v1/models returns only free models (id ends :free, or prompt and
+  # completion pricing are both 0), evaluated live on every call so it
+  # adapts as OpenRouter adds/retires free models. Paid chat completions
+  # are rejected with 403 before reaching OpenRouter. Auth passes through
+  # untouched; the proxy never sees or stores any API key. Stdlib-only
+  # Python; source: deploy/windows/openrouter-free-proxy.py.
+  free-proxy:
+    image: python:3.13-slim
+    container_name: openrouter-free-proxy
+    network_mode: "service:tailscale"
+    restart: unless-stopped
+    mem_limit: 256m
+    memswap_limit: 256m
+    depends_on:
+      - tailscale
+    environment:
+      - PROXY_PORT=8011
+    volumes:
+      - ./openrouter-free-proxy.py:/proxy/openrouter-free-proxy.py:ro
+    command: ["python", "/proxy/openrouter-free-proxy.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8011/health',timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
 volumes:
   tailscale-state:
+  open-webui:

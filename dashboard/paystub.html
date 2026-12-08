@@ -1,0 +1,43 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Paystub • Onyx &amp; Ink</title><link rel="stylesheet" href="/style.css?v=20261128-paystub5"><script src="/paystub.js?v=20261128-paystub5" defer></script></head><body class="loginPage"><div class="loginAura"></div>
+
+<form id="paystubLogin" hidden><div class="loginBrand">O<span>&amp;</span>I</div><p class="eyebrow">ONYX &amp; INK</p><h1>Your paystub.</h1><p class="mut">Sign in with your Employee ID and paystub password to see your pay.</p><label><span>Employee ID</span><input id="paystubEmployeeId" type="text" autocomplete="username" placeholder="ONYX-001" required></label><label><span>Password</span><input id="paystubPassword" type="password" autocomplete="current-password" placeholder="••••••••" required></label><button type="submit" class="btn">View my paystub <span>→</span></button><p id="paystubNotice" role="status"></p><small>Only you can see your paystub · Private by design</small></form>
+
+<div id="paystubView" class="paystubCard" hidden>
+<div class="loginBrand">O<span>&amp;</span>I</div>
+<p class="eyebrow">ONYX &amp; INK · PAYSTUB</p>
+<h1 id="stubName">—</h1>
+<p class="mut"><span id="stubId">—</span></p>
+<label class="paystubSelect"><span>Pay period</span><select id="periodSelect"></select></label>
+<div class="paystubRow"><span>Pay day</span><b id="stubPayDay">—</b></div>
+<div class="paystubRow"><span>Early deposit date</span><b id="stubEarlyDate">—</b></div>
+<div class="paystubRow"><span>Early deposit</span><b id="stubEarly">—</b></div>
+<div class="paystubRow"><span>Hourly rate</span><b id="stubRate">—</b></div>
+<div class="paystubRow"><span>Paid hours</span><b id="stubHours">—</b></div>
+<div class="paystubRow"><span>Gross pay</span><b id="stubGross">—</b></div>
+<div class="paystubRow"><span>Withholding</span><b id="stubWithholding">—</b></div>
+<div class="paystubNet"><span>Net pay</span><b id="stubNet">—</b></div>
+<p id="stubWarn" class="paystubWarn" hidden></p>
+<p id="stubNote" class="mut small paystubNote"></p>
+<div class="paystubSection" id="historySection" hidden>
+<h2>Pay history</h2>
+<p class="mut small">Every pay period, most recent first.</p>
+<div class="paystubYtd" id="ytdBox"><div class="paystubRow"><span id="ytdLabel">2026 YTD · Hours</span><b id="ytdHours">—</b></div><div class="paystubRow"><span>Gross pay</span><b id="ytdGross">—</b></div><div class="paystubRow"><span>Withheld</span><b id="ytdWithheld">—</b></div><div class="paystubRow"><span>Net pay</span><b id="ytdNet">—</b></div></div>
+<table class="paystubTable"><thead><tr><th>Pay period</th><th>Pay day</th><th>Hours</th><th>Gross</th><th>Withheld</th><th>Net</th></tr></thead><tbody id="historyBody"></tbody></table>
+</div>
+<div class="paystubSection" id="timeoffSection" hidden>
+<h2>Time off</h2>
+<p class="mut small">30 min sick + 30 min personal per 4 hours worked. No cap, balances carry forward.</p>
+<div class="paystubYtd"><div class="paystubRow"><span>Sick time available</span><b id="toSick">—</b></div><div class="paystubRow"><span>Sick accrued · used</span><b id="toSickDetail">—</b></div><div class="paystubRow"><span>Personal time available</span><b id="toPersonal">—</b></div><div class="paystubRow"><span>Personal accrued · used</span><b id="toPersonalDetail">—</b></div></div>
+<p class="mut small">To use sick or personal time, request it on the Clock-In/Out form — set the clock question to 'Time Off Request' and fill in the type, hours, and date. Your balance updates from the form.</p>
+</div>
+<div class="paystubActions"><button type="button" id="printBtn" class="btn">Print paystub</button><button type="button" id="downloadBtn" class="btn btnGhost">Download history (CSV)</button></div>
+<div class="paystubLinks"><button type="button" id="changePwBtn">Change password</button><button type="button" id="logoutBtn">Sign out</button></div>
+<form id="changePwForm" hidden>
+<label><span>Current password</span><input id="pwCurrent" type="password" autocomplete="current-password" required></label>
+<label><span>New password</span><input id="pwNew" type="password" autocomplete="new-password" required></label>
+<button type="submit" class="btn">Save new password</button>
+<p id="pwNotice" role="status"></p>
+</form>
+</div>
+
+</body></html>

@@ -126,7 +126,14 @@ class AgentChat:
         for item in history:messages.append({'role':item['role'],'content':item['body'][:800]})
         messages.append({'role':'user','content':[{'type':'text','text':body}]+blocks if blocks else body})
         try:
-            llm=self.get_llm(cfg,agent)
+            # Nov 6, 2026: vision turns need a much larger token budget.
+            # The chat cap is 160–260 tokens, and Gemini 3.x spends its
+            # thinking budget inside max_tokens — at 260 the model
+            # returned "Here is the visual breakdown, James:\n\n**" and
+            # stopped (same root cause as the Oct 31 voice cut-off).
+            # inspect_image already uses 800; chat vision gets 1200 so a
+            # two-image breakdown has room for thinking + visible text.
+            llm=self.get_llm(cfg,agent,cap_tokens=1200 if vision else None)
             # A presentation may discuss a product (for example, a tumbler), but it
             # is not an image-generation request.  Check this intent first so the
             # product noun cannot divert a Google Slides request into Design.
@@ -145,6 +152,11 @@ class AgentChat:
                 answer=self.act(agent,messages,request_id,llm,source=source,speaker=speaker)
             else:
                 answer=str(llm.call(messages))[:4000]
+                if vision and len(answer.strip()) < 40:
+                    # A stub vision answer means the budget was spent on
+                    # thinking, not visible text — retry once with the same
+                    # messages before giving James a fragment.
+                    answer=str(llm.call(messages))[:4000]
                 # v13.7: a fast-path model can still output a tool
                 # call as text ("{"tool": "project_context", ...}").
                 # Never return that raw JSON to the user: unwrap
@@ -195,18 +207,19 @@ class AgentChat:
                 db.execute('INSERT INTO messages(agent,role,body,source) VALUES (?,?,?,?)',(agent,'assistant',answer,source))
                 db.execute('UPDATE requests SET answer=? WHERE id=?',(answer,request_id));db.commit();return answer
 
-    def get_llm(self,cfg,agent='Morgan'):
+    def get_llm(self,cfg,agent='Morgan',cap_tokens=None):
         with self.model_lock:
             if self.llm is None:
                 from staff.model_routing import RoutedLLM
                 # Discord and dashboard answers are conversational updates, not
                 # reports. A small completion cap keeps replies readable and
                 # preserves the shared cloud allowance.
-                try:max_tokens=max(160,min(260,int(cfg.get('GROQ_MAX_COMPLETION_TOKENS','1000'))))
-                except ValueError:max_tokens=260
-                self.llm=RoutedLLM(self.root,cfg,'Morgan',max_tokens=max_tokens)
+                try:default_tokens=max(160,min(260,int(cfg.get('GROQ_MAX_COMPLETION_TOKENS','1000'))))
+                except ValueError:default_tokens=260
+                self.llm=RoutedLLM(self.root,cfg,'Morgan',max_tokens=default_tokens)
             from staff.model_routing import RoutedLLM
-            if isinstance(self.llm,RoutedLLM):return RoutedLLM(self.root,cfg,agent,max_tokens=self.llm.max_tokens)
+            cap = cap_tokens if cap_tokens is not None else self.llm.max_tokens
+            if isinstance(self.llm,RoutedLLM):return RoutedLLM(self.root,cfg,agent,max_tokens=cap)
             return self.llm
 
     @staticmethod

@@ -41,8 +41,8 @@ INBOUND_SUFFIXES={".png",".jpg",".jpeg",".webp",".gif",".pdf",".docx",".txt",".m
 AUDIO_SUFFIXES={".ogg",".oga",".opus",".mp3",".wav",".m4a"}
 OUTBOUND_SUFFIXES={".png",".jpg",".jpeg",".webp",".svg",".pdf",".csv",".doc",".docx",".txt",".md",".xls",".xlsx"}
 MAX_INBOUND_FILES=5
-MAX_INBOUND_BYTES=10_000_000
-MAX_INBOUND_TOTAL=15_000_000
+MAX_INBOUND_BYTES=25_000_000
+MAX_INBOUND_TOTAL=50_000_000
 MAX_OUTBOUND_FILES=5
 MAX_OUTBOUND_BYTES=25_000_000
 MAX_AUDIO_BYTES=15_000_000
@@ -165,7 +165,7 @@ class DiscordBridge:
                 skipped.append(name+' (unsupported file type)');continue
             size=item.get('size')
             if isinstance(size,int) and size>MAX_INBOUND_BYTES:
-                skipped.append(name+' (over 10 MB)');continue
+                skipped.append(name+' (over 25 MB)');continue
             url=item.get('url') or item.get('proxy_url')
             if not url:
                 skipped.append(name+' (no download link)');continue
@@ -178,7 +178,7 @@ class DiscordBridge:
             except Exception:
                 skipped.append(name+' (download failed)');continue
             if not content or len(content)>MAX_INBOUND_BYTES or total+len(content)>MAX_INBOUND_TOTAL:
-                skipped.append(name+' (over the combined 15 MB limit)');continue
+                skipped.append(name+' (over the combined 50 MB limit)');continue
             path=folder/(message_id+'--'+name)
             path.write_bytes(content);path.chmod(0o600)
             paths.append(path);total+=len(content)
@@ -702,9 +702,34 @@ class DiscordBridge:
                         self.followup(token,data,'Pick a voice channel in this server and try again.')
                         return
                     supervisor.request_join(agent,guild,voice_channel,text_channel=channel)
+                    # File queue too (Nov 13): the dashboard supervisor
+                    # polls voice-join-requests.jsonl every 10s, so the
+                    # join lands even if this bridge's supervisor is not
+                    # the one holding the voice sessions. Human-initiated
+                    # (autonomous false) so there is no 30-minute cap.
+                    try:
+                        import json as _json
+                        from pathlib import Path as _Path
+                        _q = _Path(self.root) / 'work' / 'voice-join-requests.jsonl'
+                        with _q.open('a') as _f:
+                            _f.write(_json.dumps({'agents': [agent], 'guild_id': guild, 'channel_id': voice_channel, 'reason': 'Slash command /join-voice', 'text_channel': channel, 'requested_by': agent, 'autonomous': False}) + '\n')
+                    except Exception:
+                        pass
                     self.followup(token,data,'Joining '+agent+' to the voice channel. Say hello when you see them there.')
                 else:
                     supervisor.request_leave(agent)
+                    # File queue too (Nov 13): the dashboard supervisor
+                    # polls voice-leave-requests.jsonl every 10s, so the
+                    # leave lands even if this bridge's supervisor is not
+                    # the one holding the voice session.
+                    try:
+                        import json as _json
+                        from pathlib import Path as _Path
+                        _q = _Path(self.root) / 'work' / 'voice-leave-requests.jsonl'
+                        with _q.open('a') as _f:
+                            _f.write(_json.dumps({'agent': agent}) + '\n')
+                    except Exception:
+                        pass
                     self.followup(token,data,'Sending '+agent+' out of the voice channel.')
                 return
         except Exception as error:
@@ -758,6 +783,43 @@ class DiscordBridge:
             with Path(path).open('rb') as stream:
                 self.api('POST','/channels/'+channel+'/messages',token,files={'files[0]':(Path(path).name,stream)},data={'payload_json':json.dumps({'content':(prefix+' shared a file: ' if prefix else 'shared a file: ')+Path(path).name,'allowed_mentions':{'parse':[]}})})
         return {'result':'Discord '+('private staff message' if recipient else 'staff-floor message')+' posted'+(' with '+str(len(files))+' file(s).' if files else '.'),'channel':channel,'message_id':str(result.get('id',''))}
+    def dm_user(self, user_id, text, token=''):
+        """Send a direct message to a Discord user (James or Jaunee).
+
+        A bot cannot ring a user, so a voice call invitation is a DM:
+        the agent joins the voice channel, then this DM tells the person
+        to join it. Returns the DM channel id and message id, or raises
+        RuntimeError if Discord refuses (e.g. the user has DMs closed).
+        """
+        token = token or self.token('Morgan') or self.token()
+        if not token:
+            raise ValueError('Enable Discord and save a bot token in Settings.')
+        if not re.fullmatch(r'\d{16,22}', str(user_id)):
+            raise ValueError('Not a valid Discord user id.')
+        channel = self.api('POST', '/users/@me/channels', token,
+                           json={'recipient_id': str(user_id)})
+        dm_id = str(channel.get('id', '') or '')
+        if not self.valid_channel(dm_id):
+            raise RuntimeError('Discord would not open a DM channel.')
+        message = self.api('POST', '/channels/' + dm_id + '/messages', token,
+                           json={'content': str(text).strip()[:2000],
+                                 'allowed_mentions': {'parse': []}})
+        return {'channel': dm_id, 'message_id': str(message.get('id', ''))}
+    def invite_to_voice(self, user_id, agent, guild_id, channel_id, reason=''):
+        """DM James or Jaunee inviting them to a voice call.
+
+        The agent is already joining the voice channel; this DM is the
+        ring. The channel link opens Discord straight to the voice
+        channel so they can tap to join.
+        """
+        link = 'https://discord.com/channels/%s/%s' % (guild_id, channel_id)
+        who = DISCORD_SPEAKERS_BY_ID.get(str(user_id), 'there')
+        name = str(who).split(',')[0]
+        text = ('Hi %s, %s would like to talk on voice%s. '
+                'I am in the voice channel now — join me here: %s'
+                % (name, agent, (' about ' + str(reason).strip() if str(reason).strip() else ''),
+                   link))
+        return self.dm_user(user_id, text)
     def project_thread(self, project, briefing):
         """Create a stable project discussion thread in the staff floor when allowed."""
         if not self.enabled():return None
@@ -1192,7 +1254,7 @@ class DiscordBridge:
             self._voice_supervisor = shared
             return shared
         from staff.discord_voice import DiscordVoiceSupervisor
-        supervisor=DiscordVoiceSupervisor(self.root,self.chat,self.stop)
+        supervisor=DiscordVoiceSupervisor(self.root,self.chat,self.stop,bridge=self)
         supervisor.start()
         self._voice_supervisor=supervisor
         type(self)._shared_voice_supervisor=supervisor

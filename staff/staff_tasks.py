@@ -89,7 +89,30 @@ def complete(root, task_id, summary):
             task.update({'status': 'complete', 'updated': datetime.now(BUSINESS_TZ).isoformat(timespec='seconds'),
                          'result': ' '.join(str(summary or '').split())[:500]})
             _save(root, data)
+            _announce_completion(root, task)
             return
+
+
+def _announce_completion(root, task):
+    # When one agent finishes a task assigned by another agent, say so on
+    # the staff floor. Otherwise the work lands silently in the queue and
+    # nobody watching Discord sees the agent respond. A Discord failure
+    # must never break task completion, so every failure is swallowed.
+    sender = str(task.get('from', ''))
+    agent = str(task.get('to', ''))
+    if sender not in STAFF or agent not in STAFF:
+        return
+    try:
+        from dotenv import dotenv_values
+        cfg = dotenv_values(Path(root) / '.env')
+        if str(cfg.get('DISCORD_ENABLED', '')).lower() != 'true':
+            return
+        from staff.discord_bridge import DiscordBridge
+        summary = ' '.join(str(task.get('result', '')).split())[:200]
+        text = ('Done for ' + sender + ': ' + summary) if summary else ('Done for ' + sender + '.')
+        DiscordBridge(root, None, None).send(agent, text, (), '')
+    except Exception:
+        return
 
 
 def release(root, task_id):

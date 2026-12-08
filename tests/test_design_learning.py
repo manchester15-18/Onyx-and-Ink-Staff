@@ -40,6 +40,22 @@ class DesignLearningTests(unittest.TestCase):
         Image.new("RGB", (1024, 1024), (0, 0, 0)).save(src)
         with self.assertRaises(ValueError):
             critique_design(self.root, src, "shirt", "great", "x", "y")
+    def test_critique_forces_fail_when_text_found_with_pass(self):
+        # Nov 6 QC: Oct 27 Jordan recorded PASS with text_found=True
+        # (luggage-tag v2, NAME/TAME). A pass with AI text is impossible.
+        src = self.root / "work" / "test.png"
+        Image.new("RGB", (1024, 1024), (0, 0, 0)).save(src)
+        rec = critique_design(self.root, src, "luggage tag", "pass", "Good tag.", "Card text.", text_found=True)
+        self.assertEqual(rec["verdict"], "fail")
+        self.assertEqual(rec["verdict_requested"], "pass")
+        self.assertTrue(rec["qc_forced_verdict"])
+    def test_add_lesson_rejects_none_junk(self):
+        # Nov 6 QC: "NONE" lessons polluted design-lessons.json on Oct 27
+        # and were fed back into prompts as "learned from past critiques: NONE".
+        self.assertFalse(add_lesson(self.root, "keychain", "NONE"))
+        self.assertFalse(add_lesson(self.root, "keychain", "none"))
+        self.assertFalse(add_lesson(self.root, "keychain", "N/A"))
+        self.assertNotIn("NONE", learned_lessons_for(self.root, "keychain"))
 
 if __name__ == "__main__":
     unittest.main()

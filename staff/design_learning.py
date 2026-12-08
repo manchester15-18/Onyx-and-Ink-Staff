@@ -24,6 +24,7 @@ CrewAI Avery gets two new tools in main.py: "Critique a design" and
 "Generate a design with learned lessons" (the latter is generate_text_free,
 which already applies lessons automatically).
 """
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,10 +65,19 @@ def _save_lessons(root, data):
     path.write_text(json.dumps(data, indent=2))
 
 
+# Nov 6, 2026 QC hard-wiring: lessons that carry no instruction must never
+# be stored. "NONE" entries polluted work/design-lessons.json on Oct 27
+# (and were then fed back into every prompt as "learned from past
+# critiques: ...; NONE; ...").
+_JUNK_LESSONS = {"none", "n/a", "na", "no", "nothing", "pass", "fail", "n/a."}
+
+
 def add_lesson(root, product, lesson, scope="product"):
     """Add a lesson, deduplicated, most-recent-first, capped."""
     lesson = (lesson or "").strip()
     if not lesson:
+        return False
+    if lesson.lower().strip(" .!") in _JUNK_LESSONS:
         return False
     data = load_lessons(root)
     if scope == "global":
@@ -134,6 +144,20 @@ def critique_design(root, image_path, product, verdict, what_was_right, what_was
     verdict = str(verdict).lower()
     if verdict not in ("pass", "partial", "fail"):
         raise ValueError("verdict must be pass, partial, or fail")
+    # Nov 6, 2026 QC hard-wiring: a design with AI text anywhere in the
+    # image cannot pass. On Oct 27 Jordan recorded PASS for the luggage-tag
+    # v2 image with text_found=True (NAME/TAME on the card), and only a
+    # later re-inspection caught it. Force the verdict to fail and keep
+    # the requested verdict on the record so the override is auditable.
+    verdict_requested = verdict
+    qc_forced_verdict = False
+    if text_found and verdict == "pass":
+        verdict = "fail"
+        qc_forced_verdict = True
+        what_was_wrong = (
+            (str(what_was_wrong) + " " if what_was_wrong else "")
+            + "[QC: verdict forced from pass to fail — AI text was found in the image, so a pass is not possible.]"
+        )
     src = Path(image_path)
     checks = {}
     if not src.exists():
@@ -162,6 +186,9 @@ def critique_design(root, image_path, product, verdict, what_was_right, what_was
         "agent": agent,
         "product": str(product),
         "verdict": verdict,
+        "verdict_requested": verdict_requested,
+        "qc_forced_verdict": qc_forced_verdict,
+        "file_hash": hashlib.sha256(src.read_bytes()).hexdigest() if src.exists() else None,
         "what_was_right": what_was_right,
         "what_was_wrong": what_was_wrong,
         "suggested_fix": suggested_fix,

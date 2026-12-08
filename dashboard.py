@@ -47,11 +47,14 @@ MAILBOX = Mailbox(ROOT)
 STOP = threading.Event()
 DESIRED = ROOT/'work'/'monitor-enabled.json'
 from staff.dashboard_access import Access
+from staff.paystub_access import PaystubAccess
+from staff import paystub_data
 from staff.agent_chat import AgentChat
 from staff.discord_bridge import DiscordBridge
 from staff.agent_actions import Actions
 from staff.model_routing import routing_status, DEFAULTS
 ACCESS = Access(ROOT)
+PAYSTUB = PaystubAccess(ROOT)
 CHAT = AgentChat(ROOT)
 DISCORD = DiscordBridge(ROOT,CHAT,STOP)
 AUTONOMY = StaffAutonomy(ROOT)
@@ -141,6 +144,15 @@ def supervise():
                 except (ValueError,OSError):pass
             try:AUTONOMY.tick()
             except (ValueError,OSError):pass
+            # Nov 13, 2026: keep the voice-call supervisor alive so an
+            # agent-initiated voice_join (to another agent, James, or
+            # Jaunee) is picked up from the file queue within seconds.
+            # The supervisor only started lazily on /join-voice before,
+            # so agent-initiated calls sat in the queue unprocessed.
+            # voice_supervisor() is idempotent: it returns the running
+            # supervisor when one already exists.
+            try:DISCORD.voice_supervisor()
+            except Exception:pass
             try:post_daily_brief()
             except Exception:pass
 
@@ -357,7 +369,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,b'<h2>Google Workspace connected.</h2><p>You may close this tab and return to Onyx &amp; Ink.</p>','text/html; charset=utf-8')
         if not self.allowed():return self.reply(403,{'error':'Local access only.'})
         if path=='/healthz':return self.reply(200,{'status':'ok'})
-        if path=='/app.js' or path=='/style.css':pass
+        if path in ('/app.js','/style.css','/paystub.js','/employees.js'):pass
+        elif path in ('/employees','/employees/paystub','/employees/timeoff','/employees/history','/employees/withholding','/employees/direct-deposit','/employees/info'):
+            return self.reply(200,(ROOT/'dashboard'/'employees.html').read_bytes(),'text/html; charset=utf-8')
+        elif path=='/paystub':
+            self.send_response(302);self.send_header('Location','/employees');self.send_header('Cache-Control','no-store');self.end_headers();return
+        elif path in ('/api/employees','/api/paystub'):
+            employee_id=PAYSTUB.session_employee(self)
+            if not employee_id:return self.reply(401,{'error':'Sign in to view your paystub.'})
+            name=PAYSTUB.employee_name(employee_id)
+            try:stub=paystub_data.paystub_for(ROOT,name)
+            except Exception:return self.reply(502,{'error':'Payroll sheet could not be read. Try again.'})
+            if not stub:return self.reply(404,{'error':'No paystub found for this employee.'})
+            employee=dict(stub['employee']);employee['withholding_amount']=paystub_data.withholding_display(employee)
+            try:history=paystub_data.history_for(ROOT,name,stub['period'].get('start'))
+            except Exception:history={'history':[],'ytd':{'year':2026,'hours':'0.00','gross':'$0.00','withholding':'$0.00','net':'$0.00'}}
+            try:timeoff=paystub_data.timeoff_for(ROOT,name)
+            except Exception:timeoff=None
+            try:employee_info=paystub_data.employee_info_for(ROOT,name)
+            except Exception:employee_info=None
+            return self.reply(200,{'employee_id':employee_id,'employee':employee,'period':stub['period'],'history':history['history'],'ytd':history['ytd'],'timeoff':timeoff,'employee_info':employee_info})
         elif path=='/ca.crt':
             return self.reply(200,(ROOT/'work'/'certificates'/'onyx-dashboard-ca.crt').read_bytes(),'application/x-x509-ca-cert')
         elif not ACCESS.authenticated(self):
@@ -392,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
                 filename=re.sub(r'[^A-Za-z0-9._-]+','-',title).strip('-')[:100] or 'report'
                 return self.reply(200,content,'application/pdf',{'Content-Disposition':content_disposition(filename+'.pdf')})
             except (ValueError,OSError):return self.reply(404,{'error':'Report not found.'})
-        names={'/':'index.html','/overview':'index.html','/inbox':'index.html','/activity':'index.html','/reports':'index.html','/settings':'index.html','/chat':'index.html','/files':'index.html','/live':'index.html','/app.js':'app.js','/style.css':'style.css','/preview-modern.html':'preview-modern.html'}
+        names={'/':'index.html','/overview':'index.html','/inbox':'index.html','/activity':'index.html','/reports':'index.html','/settings':'index.html','/chat':'index.html','/files':'index.html','/live':'index.html','/app.js':'app.js','/style.css':'style.css','/paystub.js':'paystub.js','/employees.js':'employees.js','/preview-modern.html':'preview-modern.html'}
         if path not in names:return self.reply(404,{'error':'Not found.'})
         name=names[path];kind={'html':'text/html; charset=utf-8','js':'text/javascript','css':'text/css'}[name.split('.')[-1]]
         self.reply(200,(ROOT/'dashboard'/name).read_bytes(),kind)
@@ -412,6 +443,42 @@ class Handler(BaseHTTPRequestHandler):
                 secure='; Secure' if isinstance(self.connection,ssl.SSLSocket) or CLOUD_MODE else ''
                 self.send_response(200);self.send_header('Set-Cookie','onyx_session='+session+'; Path=/; HttpOnly'+secure+'; SameSite=Strict; Max-Age=43200');self.send_header('Content-Type','application/json');self.send_header('Content-Length','11');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'{"ok":true}');return
             except Exception:return self.reply(400,{'error':'Invalid login.'})
+        if self.path in ('/api/employees/login','/api/paystub/login') and self.allowed() and allowed_origin:
+            try:
+                length=int(self.headers.get('Content-Length','0'))
+                if length<0 or length>2048:raise ValueError()
+                data=json.loads(self.rfile.read(length));session=PAYSTUB.login(str(data.get('employeeId','')),str(data.get('password','')),self.client_address[0])
+                if not session:return self.reply(401,{'error':'Incorrect Employee ID or password, or too many attempts. Try again later.'})
+                secure='; Secure' if isinstance(self.connection,ssl.SSLSocket) or CLOUD_MODE else ''
+                self.send_response(200);self.send_header('Set-Cookie','onyx_paystub_session='+session+'; Path=/; HttpOnly'+secure+'; SameSite=Strict; Max-Age=43200');self.send_header('Content-Type','application/json');self.send_header('Content-Length','11');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'{"ok":true}');return
+            except Exception:return self.reply(400,{'error':'Invalid login.'})
+        if self.path in ('/api/employees/logout','/api/paystub/logout') and self.allowed() and allowed_origin:
+            PAYSTUB.logout(self)
+            self.send_response(200);self.send_header('Set-Cookie','onyx_paystub_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');self.send_header('Content-Type','application/json');self.send_header('Content-Length','11');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(b'{"ok":true}');return
+        if self.path in ('/api/employees/change-password','/api/paystub/change-password') and self.allowed() and allowed_origin:
+            employee_id=PAYSTUB.session_employee(self)
+            if not employee_id:return self.reply(401,{'error':'Sign in to change your password.'})
+            try:
+                length=int(self.headers.get('Content-Length','0'))
+                if length<0 or length>2048:raise ValueError()
+                data=json.loads(self.rfile.read(length))
+                new_password=str(data.get('newPassword',''))
+                if len(new_password)<6:return self.reply(400,{'error':'New password must be at least 6 characters.'})
+                if not PAYSTUB.change_password(employee_id,str(data.get('currentPassword','')),new_password):return self.reply(401,{'error':'Current password is incorrect.'})
+                return self.reply(200,{'ok':True})
+            except Exception:return self.reply(400,{'error':'Invalid request.'})
+        if self.path=='/api/employees/request-timeoff' and self.allowed() and allowed_origin:
+            employee_id=PAYSTUB.session_employee(self)
+            if not employee_id:return self.reply(401,{'error':'Sign in to request time off.'})
+            name=PAYSTUB.employee_name(employee_id)
+            try:
+                length=int(self.headers.get('Content-Length','0'))
+                if length<0 or length>4096:raise ValueError()
+                data=json.loads(self.rfile.read(length))
+                ok,message,balances=paystub_data.request_timeoff(ROOT,name,str(data.get('type','')),data.get('hours'),str(data.get('date','')))
+                if not ok:return self.reply(400,{'error':message})
+                return self.reply(200,{'ok':True,'message':message,'timeoff':balances})
+            except Exception:return self.reply(400,{'error':'Invalid request.'})
         if not self.allowed() or not allowed_origin or self.headers.get('X-Dashboard-Token')!=TOKEN or not ACCESS.authenticated(self):
             return self.reply(403,{'error':'Local dashboard authorization required.'})
         try:

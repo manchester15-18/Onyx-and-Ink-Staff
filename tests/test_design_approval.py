@@ -4,8 +4,9 @@ from pathlib import Path
 from PIL import Image
 from staff.design_approval import (
     approve_design, reject_design, revoke_approval, list_approvals, get_references,
-    is_approved, reference_notation,
+    is_approved, reference_notation, qc_gate, batch_qc,
 )
+from staff.design_learning import critique_design
 
 class DesignApprovalTests(unittest.TestCase):
     def setUp(self):
@@ -15,8 +16,11 @@ class DesignApprovalTests(unittest.TestCase):
         Image.new("RGB", (1024, 1024), (0, 0, 0)).save(self.src)
     def tearDown(self):
         self.tmp.cleanup()
+    def _pass_critique(self, product="keychain"):
+        return critique_design(self.root, self.src, product, "pass", "Good.", "", text_found=False, agent="Donald")
     def test_approve_reference_and_list(self):
-        r = approve_design(self.root, self.src, "keychain", approver="Donald", notation="Standard: round, diamond, blank, no text.", as_reference=True)
+        self._pass_critique()
+        r = approve_design(self.root, self.src, "keychain", approver="Donald", agent="Avery", notation="Standard: round, diamond, blank, no text.", as_reference=True)
         self.assertEqual(r["status"], "reference")
         self.assertTrue(r["reference"])
         self.assertTrue(is_approved(self.root, self.src))
@@ -30,10 +34,42 @@ class DesignApprovalTests(unittest.TestCase):
         self.assertEqual(get_references(self.root, "shirt"), [])
         self.assertFalse(is_approved(self.root, self.src))
     def test_revoke_clears_reference_but_keeps_record(self):
-        approve_design(self.root, self.src, "keychain", approver="Donald", as_reference=True)
+        self._pass_critique()
+        approve_design(self.root, self.src, "keychain", approver="Donald", agent="Avery", as_reference=True)
         revoke_approval(self.root, self.src, approver="James", notes="Standard changed.")
         self.assertEqual(get_references(self.root, "keychain"), [])
         self.assertEqual(list_approvals(self.root, status="revoked")[0]["status"], "revoked")
+    def test_qc_gate_blocks_approval_without_critique(self):
+        # Nov 6 QC gate: no recorded critique, no approval — claim alone is not enough.
+        passed, checks = qc_gate(self.root, self.src, product="keychain")
+        self.assertFalse(passed)
+        with self.assertRaises(ValueError):
+            approve_design(self.root, self.src, "keychain", approver="Donald", agent="Avery")
+        self.assertFalse(is_approved(self.root, self.src))
+    def test_qc_gate_blocks_approval_on_partial_or_text(self):
+        critique_design(self.root, self.src, "keychain", "partial", "Good.", "Small text.", text_found=True, agent="Donald")
+        passed, _ = qc_gate(self.root, self.src, product="keychain")
+        self.assertFalse(passed)
+        with self.assertRaises(ValueError):
+            approve_design(self.root, self.src, "keychain", approver="Donald", agent="Avery")
+    def test_qc_gate_blocks_self_approval(self):
+        self._pass_critique()
+        with self.assertRaises(ValueError):
+            approve_design(self.root, self.src, "keychain", approver="Avery", agent="Avery")
+    def test_qc_gate_passes_with_pass_critique(self):
+        self._pass_critique()
+        passed, checks = qc_gate(self.root, self.src, product="keychain")
+        self.assertTrue(passed)
+        r = approve_design(self.root, self.src, "keychain", approver="Donald", agent="Avery")
+        self.assertEqual(r["status"], "approved")
+    def test_batch_qc_reports_per_file(self):
+        self._pass_critique()
+        other = self.root / "work" / "e.png"
+        Image.new("RGB", (1024, 1024), (255, 255, 255)).save(other)
+        results = batch_qc(self.root, self.root / "work", product="keychain")
+        by_name = {Path(r["image"]).name: r for r in results}
+        self.assertTrue(by_name["d.png"]["passed"])
+        self.assertFalse(by_name["e.png"]["passed"])
     def test_bad_status_rejected(self):
         from staff.design_approval import set_approval
         with self.assertRaises(ValueError):

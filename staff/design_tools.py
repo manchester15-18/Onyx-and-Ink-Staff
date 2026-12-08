@@ -37,14 +37,17 @@ WRAP_WARNING = (
 
 
 PRODUCT_LOCKS = {
-    "tumbler": "blank oval nameplate for personalization, single 20oz straight skinny tumbler only, not a can, not a mug, not a greeting card, not a shirt",
-    "snow globe tumbler": "single snow globe tumbler only, with a clear snow globe section, not a regular tumbler, not a can, not a mug",
+    # Nov 6, 2026 QC hard-wiring: locks now carry the exact language that
+    # fixed the Oct 27 / Nov 6 failures, so a generation does not depend on
+    # a learned lesson being present to avoid a known failure.
+    "tumbler": "blank oval nameplate for personalization, art printed ON the tumbler body, not a border or frame around it, single 20oz straight skinny tumbler only, no second tumbler in the background, not a can, not a mug, not a greeting card, not a shirt",
+    "snow globe tumbler": "double-wall snow globe tumbler with a lid and straw, clear fillable chamber between the inner and outer walls with liquid, glitter, orbeez or small ornaments floating inside it for a snow globe effect, no glass dome, no tree or snow scene diorama, not a standalone round snow globe on a base, not a regular tumbler, not a can, not a mug",
     "acrylic tumbler": "single clear acrylic snow globe tumbler only, not a regular tumbler, not a can, not a mug",
     "keychain": "single round keychain with metal ring only, not a tumbler, not a pen, not a card",
     "pen": "single customizable pen only, not a tumbler, not a keychain, not a pencil",
-    "luggage tag": "single luggage tag only, not a tumbler, not a keychain, not a card",
-    "shirt": "single t-shirt on a clean background only, not a tumbler, not a hoodie, not a model wearing it",
-    "puzzle": "single jigsaw puzzle box with puzzle pieces only, not a tumbler, not a board game, not a card",
+    "luggage tag": "single luggage tag only, ID card completely blank with no form labels, no NAME/ADDRESS lines, no price text, clean single-tag composition, not a tumbler, not a keychain, not a card",
+    "shirt": "single short-sleeve t-shirt, flat lay, on a clean background only, plain black neck label with no lettering, no prop products in frame, not a tumbler, not a hoodie, not a long-sleeve shirt, not a model wearing it",
+    "puzzle": "completed jigsaw puzzle art plus loose pieces only, no box, no packaging, no text on packaging, not a tumbler, not a board game, not a card",
     "bookmark": "single bookmark only, flat, not a tumbler, not a card, not a book",
     "ornament": "single Christmas ornament only, round, with a hanging loop, not a tumbler, not a bauble cluster, not a card",
 }
@@ -59,13 +62,19 @@ def build_text_free_prompt(prompt, product="tumbler"):
     if not prompt:
         raise ValueError("Design prompt is empty.")
     lowered = prompt.lower()
-    if "no text" in lowered:
-        return prompt
     lock = PRODUCT_LOCKS.get(str(product).lower(), f"single {product} only")
-    suffix = (
-        ", no text, no letters, no words, no numbers, no brand name, "
-        "no logo text, blank personalization area if applicable, " + lock
+    # Nov 6, 2026 QC: the old code returned the prompt unchanged when it
+    # already contained "no text" — which silently dropped the product lock
+    # (the Nov 6 shirt v1 prompt had no lock at all). The lock is ALWAYS
+    # appended now; only the no-text clause itself is not duplicated.
+    no_text_clause = (
+        "no text, no letters, no words, no numbers, no brand name, "
+        "no logo text, no text on packaging, labels, neck labels, cards, "
+        "or price tags, blank personalization area if applicable, "
     )
+    if "no text" in lowered:
+        return prompt.rstrip(",. ") + ", " + lock
+    suffix = ", " + no_text_clause + lock
     return prompt.rstrip(",. ") + suffix
 
 

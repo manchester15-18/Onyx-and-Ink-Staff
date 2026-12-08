@@ -107,3 +107,55 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 .reportDelete:hover{background:rgba(255,107,94,.16)}
 input::placeholder,textarea::placeholder{color:#71717a}
 kbd{color:#a1a1aa}
+
+/* Paystub checker (separate page, own login). */
+.paystubCard{position:relative;z-index:1;width:min(520px,94vw);max-height:92vh;overflow:auto;padding:36px;border:1px solid var(--line);border-radius:32px;background:rgba(35,35,41,.92);box-shadow:var(--shadow);backdrop-filter:blur(35px);text-align:left}
+.paystubCard h1{font-size:30px;margin:6px 0 2px}
+.paystubCard .loginBrand{margin:0 0 18px}
+.paystubRow{display:flex;justify-content:space-between;gap:14px;padding:11px 0;border-bottom:1px solid var(--line);font-size:14px}
+.paystubRow span:first-child{color:var(--secondary)}
+.paystubRow b{font-weight:650;text-align:right}
+.paystubNet{display:flex;justify-content:space-between;align-items:baseline;gap:14px;padding:16px 0 4px}
+.paystubNet span{font-size:14px;color:var(--secondary)}
+.paystubNet b{font-size:30px;letter-spacing:-.03em}
+.paystubWarn{margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(251,191,36,.16);color:var(--orange);font-size:13px;line-height:1.5}
+.paystubNote{margin-top:14px}
+.paystubCard form label{display:block;text-align:left;margin-top:18px;color:var(--secondary);font-size:11px}
+.paystubCard form label span{display:block;margin-bottom:7px}
+.paystubCard input,.paystubCard .btn{width:100%}
+.paystubCard .btn{margin-top:14px}
+.paystubCard #pwNotice{min-height:18px;color:var(--red);font-size:13px}
+.paystubLinks{display:flex;justify-content:space-between;gap:10px;margin-top:18px}
+.paystubLinks button{border:0;background:none;color:var(--blue);cursor:pointer;font-size:13px;padding:0}
+@media(max-width:560px){.paystubCard{padding:28px 22px}}
+
+.paystubSection{margin-top:26px;padding-top:18px;border-top:1px solid var(--line)}
+.paystubSection h2{font-size:18px;margin:0 0 4px}
+.paystubTable{width:100%;border-collapse:collapse;font-size:13px;margin-top:10px}
+.paystubTable th,.paystubTable td{padding:8px 6px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+.paystubTable th:first-child,.paystubTable td:first-child{text-align:left}
+.paystubTable th{color:var(--secondary);font-weight:600;font-size:11px}
+.paystubTable tr:last-child td{border-bottom:0}
+.paystubTable tfoot td{font-weight:700;border-top:1px solid var(--line)}
+
+.paystubSelect{display:block;margin:18px 0 6px;color:var(--secondary);font-size:11px}
+.paystubSelect span{display:block;margin-bottom:7px}
+.paystubSelect select{width:100%;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--soft);color:var(--ink);font:inherit;font-size:14px}
+.paystubActions{display:flex;gap:10px;margin-top:20px}
+.paystubActions .btn{flex:1;margin-top:0}
+.btnGhost{background:var(--soft)!important;color:var(--ink)!important;border:1px solid var(--line)}
+.paystubYtd{margin-top:18px;padding:16px;border-radius:16px;background:var(--blueWash)}
+.paystubYtd .paystubRow{border-bottom-color:transparent;padding:6px 0}
+.paystubYtd .paystubRow:last-child{padding-bottom:0}
+@media print{.paystubLinks,.paystubActions,.paystubSelect,#changePwForm{display:none!important}.paystubCard{max-height:none;overflow:visible;box-shadow:none}}
+
+/* Employee dashboard page nav — one section per page. */
+.empNav{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 20px}
+.empNav a{padding:8px 14px;border:1px solid var(--line);border-radius:999px;color:var(--secondary);text-decoration:none;font-size:14px}
+.empNav a.active{background:var(--blue);border-color:var(--blue);color:#fff}
+
+/* Employee dashboard home cards. */
+.empCards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:12px}
+.empCard{display:block;padding:16px;border:1px solid var(--line);border-radius:12px;color:var(--ink);text-decoration:none;background:var(--paper)}
+.empCard b{display:block;margin-bottom:4px}
+.empCard span{color:var(--secondary);font-size:14px}

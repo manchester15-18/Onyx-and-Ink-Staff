@@ -40,17 +40,29 @@ REPORT_FILES = {
     "Cameron": "cameron-hr-legal.md",
 }
 
-# A claim of completed production/email work, on one line, that is not
-# qualified by a requirement, approval, pending state, or future condition.
+# A claim of completed production/email/implementation work, on one line,
+# that is not qualified by a requirement, approval, pending state, or
+# future condition. Extended Nov 13, 2026 (autonomous QC audit): claims
+# that listings or work are already live/implemented must also be flagged,
+# because Jordan's "All 5 bundle listings are live" passed QC while
+# nothing was implemented.
 _CLAIM_PATTERNS = (
     "published to production",
     "deployed to production",
+    "deployed to preview",
     "merged to main",
     "sent an email",
     "sent email to",
     "emailed james",
+    "listings are live",
+    "is live on",
+    "are live on",
+    "implemented",
+    "are live",
 )
-_QUALIFIERS = ("requir", "approval", "pending", "after ", "before ", "once ")
+_QUALIFIERS = ("requir", "approval", "pending", "after ", "before ", "once ",
+               "to be", "will be", "must be", "should be", "needs to be",
+               "planned", "proposed", "to do", "not yet", "not live")
 
 
 def _claim_flagged(line):
@@ -58,6 +70,45 @@ def _claim_flagged(line):
     if not any(pattern in lowered for pattern in _CLAIM_PATTERNS):
         return False
     return not any(qualifier in lowered for qualifier in _QUALIFIERS)
+
+
+# Department keywords: a report must contain at least one term from its own
+# agent's department, or it is the wrong deliverable (Nov 13, 2026: Cameron
+# filed Avery's bundle descriptions as his policy, and Jordan filed copy
+# as tech requirements — both passed structural QC because they had the
+# right sections). These are broad, common terms for each department so a
+# legitimate deliverable will contain at least one.
+_DEPARTMENT_KEYWORDS = {
+    "Morgan": ("operations", "decision", "register", "assignment",
+               "coordination", "brief", "overview", "status", "operations"),
+    "Avery": ("copy", "bundle", "description", "headline", "marketing",
+              "design", "gift", "customer", "deck", "slide"),
+    "Jordan": ("preview", "branch", "technical", "requirements",
+               "deployment", "checklist", "checkout", "cloudflare",
+               "implementation", "path", "pages", "test", "verify"),
+    "Cameron": ("policy", "compliance", "tax", "turnstile", "data",
+                "privacy", "legal", "rules", "section", "regulation"),
+}
+
+# Invented design names that must never appear as bundle names (Nov 13,
+# 2026: Avery invented these twice after explicit instruction not to; the
+# design names are not decided, so only "Bundle 1" through "Bundle 5" are
+# allowed). Kept as a denylist so QC catches them deterministically.
+_INVENTED_DESIGN_NAMES = (
+    "festive forest", "snowflake sparkle", "candy cane cheer",
+    "winter wonderland", "merry & bright", "christmas cheer",
+    "holiday magic", "snowy village", "twinkle lights", "yuletide joy",
+)
+
+# A bundle given a proper name, e.g. Bundle 1: "Festive Forest" or
+# Bundle 2 - Snowflake Sparkle. Only "Bundle N" itself is allowed.
+_BUNDLE_NAME_PATTERN = re.compile(
+    r"bundle\s+\d+\s*[:\-–—]\s*[\"'*_]{0,2}\s*([A-Z][A-Za-z&]+(?:\s+[A-Z][A-Za-z&]+)+)"
+)
+_GENERIC_BUNDLE_WORDS = frozenset({
+    "christmas", "tumbler", "bundles", "bundle", "holiday", "gift",
+    "set", "collection", "ready", "gift,", "personalized",
+})
 
 
 def _has_section(text, *markers):
@@ -70,8 +121,10 @@ def qc_report(agent, text):
 
     A deliverable passes when it is non-trivial, names a deliverable (or a
     summary in the standardised report format), names a next action / next
-    owner, names a remaining blocker / open decision, and claims no
-    completed production or email work.
+    owner, names a remaining blocker / open decision, claims no
+    completed production, email, or live/implemented work, contains at
+    least one term from its own agent's department (wrong-deliverable
+    guard), and invents no design name (only Bundle 1–5 are allowed).
     """
     corrections = []
     body = str(text or "").strip()
@@ -141,8 +194,66 @@ def qc_report(agent, text):
         if _claim_flagged(line):
             corrections.append(
                 "%s: remove the claimed completed action in %r — production "
-                "publishes, main merges, and emails are never claimed unless "
-                "evidence of them was supplied." % (agent, line.strip()[:120])
+                "publishes, main merges, emails, and live/implemented work "
+                "are never claimed unless evidence of them was supplied."
+                % (agent, line.strip()[:120])
+            )
+            break
+    # Department-content match (Nov 13, 2026 autonomous QC audit): a report
+    # must not be another agent's deliverable. Cameron filed Avery's bundle
+    # descriptions as his policy and Jordan filed copy as tech requirements
+    # — both passed structural QC because they had the right sections.
+    # This is deliberately narrow so generic status updates (the test
+    # fixture) are not flagged: it fires only when the report explicitly
+    # attributes itself to a different agent, or when it is a substantial
+    # report (>= 500 chars) with zero of its own department's terms and
+    # at least 3 terms from a single other department.
+    lowered_body = body.lower()
+    _prepared = re.search(r"prepared by:\s*([A-Za-z]+)", body, re.IGNORECASE)
+    if _prepared and _prepared.group(1).strip().lower() != agent.lower():
+        corrections.append(
+            "%s: this report says it was prepared by %s — deliver your own "
+            "work, not another agent's deliverable." % (agent, _prepared.group(1).strip())
+        )
+    elif len(body) >= 500:
+        dept_keywords = _DEPARTMENT_KEYWORDS.get(agent, ())
+        if dept_keywords and not any(kw in lowered_body for kw in dept_keywords):
+            for other, other_kws in _DEPARTMENT_KEYWORDS.items():
+                if other == agent:
+                    continue
+                hits = [kw for kw in other_kws if kw in lowered_body]
+                if len(set(hits)) >= 3:
+                    corrections.append(
+                        "%s: this does not read as your department's "
+                        "deliverable — it contains none of your department's "
+                        "terms and reads as %s's work. Deliver your own work: %s."
+                        % (agent, other,
+                           {"Morgan": "an operations/decision register",
+                            "Avery": "customer-facing copy or a design/asset draft",
+                            "Jordan": "technical requirements, a deployment checklist, "
+                                      "or acceptance criteria",
+                            "Cameron": "a policy or compliance section"}.get(agent, "your assigned deliverable"))
+                    )
+                    break
+    # Invented design names (Nov 13, 2026): design names are not decided,
+    # so only "Bundle 1" through "Bundle 5" are allowed. Avery invented
+    # names twice after explicit instruction not to.
+    for name in _INVENTED_DESIGN_NAMES:
+        if name in lowered_body:
+            corrections.append(
+                "%s: remove the invented design name %r — design names are "
+                "not decided. Refer to bundles only as Bundle 1 through "
+                "Bundle 5." % (agent, name)
+            )
+            break
+    for match in _BUNDLE_NAME_PATTERN.finditer(body):
+        named = match.group(1).strip()
+        words = [w.strip("\"'*_").lower() for w in named.split()]
+        if words and not all(w in _GENERIC_BUNDLE_WORDS for w in words):
+            corrections.append(
+                "%s: remove the invented design name %r after %r — design "
+                "names are not decided. Refer to bundles only as Bundle 1 "
+                "through Bundle 5." % (agent, named, match.group(0)[:40])
             )
             break
     return corrections

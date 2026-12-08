@@ -11,6 +11,22 @@ class DesignToolsTests(unittest.TestCase):
         self.assertIn("tumbler only", p)
         self.assertIn("not a can", p)
         self.assertIn("blank oval nameplate", p)
+    def test_prompt_with_no_text_already_present_still_gets_product_lock(self):
+        # Nov 6 QC: the old code returned the prompt unchanged when it
+        # already said "no text", dropping the product lock entirely
+        # (shirt v1 had no lock). The lock must always be appended.
+        p = build_text_free_prompt("Black t-shirt, no text on the neck label", product="shirt")
+        self.assertIn("short-sleeve t-shirt", p)
+        self.assertIn("plain black neck label", p)
+        self.assertIn("no prop products", p)
+        self.assertEqual(p.lower().count("no text"), 1)
+    def test_product_locks_carry_nov6_qc_language(self):
+        self.assertIn("inside the tumbler wall", build_text_free_prompt("Snow globe", product="snow globe tumbler"))
+        self.assertIn("not a standalone round snow globe", build_text_free_prompt("Snow globe", product="snow globe tumbler"))
+        self.assertIn("no box", build_text_free_prompt("Puzzle", product="puzzle"))
+        self.assertIn("completely blank", build_text_free_prompt("Tag", product="luggage tag"))
+        self.assertIn("not a border or frame", build_text_free_prompt("Tumbler", product="tumbler"))
+        self.assertIn("ON the tumbler body", build_text_free_prompt("Tumbler", product="tumbler"))
     def test_overlay_renders_real_text_and_preserves_size(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "base.png"

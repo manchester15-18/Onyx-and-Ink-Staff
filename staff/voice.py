@@ -67,6 +67,29 @@ MAX_SPEAK_CHARS = 3600
 _CHUNK = 900
 
 
+# Edge TTS voices (Nov 13): free Microsoft neural voices, no API key,
+# no daily quota. The reliable backbone -- used when Gemini (3.8 designed
+# and 2.5 prebuilt) is throttled, before the MeloTTS last resort.
+EDGE_VOICES = {
+    'Morgan': 'en-US-AriaNeural',
+    'Avery': 'en-US-GuyNeural',
+    'Jordan': 'en-GB-RyanNeural',
+    'Cameron': 'en-US-ChristopherNeural',
+}
+
+
+# Prebuilt Gemini voices (Nov 13): used when the 3.8 designed voices are
+# quota-exhausted. gemini-2.5-flash-preview-tts has its own daily quota
+# and accepts prebuiltVoiceConfig.voiceName. Distinct per agent so the
+# four agents never collapse to one voice.
+PREBUILT_VOICES = {
+    'Morgan': 'Kore',
+    'Avery': 'Puck',
+    'Jordan': 'Charon',
+    'Cameron': 'Aoede',
+}
+
+
 def profiles_path(root):
     return Path(root) / 'work' / 'agent-voices.json'
 
@@ -202,7 +225,7 @@ def _gemini_api_key(root):
         return ''
 
 
-def _gemini_synthesize_chunk(root, voice_id, text):
+def _gemini_synthesize_chunk(root, voice_id, text, prebuilt_voice=None):
     """One Gemini TTS chunk. Returns (wav_bytes, duration_seconds).
 
     v13.2: try flash-lite-tts FIRST, then flash-tts. The old code
@@ -233,16 +256,26 @@ def _gemini_synthesize_chunk(root, voice_id, text):
             headers={'Content-Type': 'application/json', 'x-goog-api-key': key,
                      'User-Agent': 'OnyxAndInkStaff/1.0'},
             method='POST')
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                payload = json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            last_error = RuntimeError('Gemini voice synthesis failed (HTTP %s).' % e.code)
-            if e.code in (404, 429):
-                continue
-            raise last_error
-        except Exception as e:  # noqa: BLE001 - surfaced as a fallback trigger
-            raise RuntimeError('Gemini voice synthesis failed: %s' % type(e).__name__)
+        payload = None
+        for _attempt, _delay in ((0, 0.0), (1, 1.0), (2, 2.0), (3, 4.0)):
+            if _delay:
+                import time as _time
+                _time.sleep(_delay)
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    payload = json.loads(resp.read())
+                break
+            except urllib.error.HTTPError as e:
+                last_error = RuntimeError('Gemini voice synthesis failed (HTTP %s).' % e.code)
+                if e.code == 429:
+                    # Transient rate limit: back off and retry the SAME
+                    # model so the agent keeps its designed voice.
+                    continue
+                if e.code == 404:
+                    break
+                raise last_error
+        if payload is None:
+            continue
         parts = ((payload.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
         blob = next((p.get('inlineData') for p in parts if p.get('inlineData')), None)
         if not blob or not blob.get('data'):
@@ -253,7 +286,110 @@ def _gemini_synthesize_chunk(root, voice_id, text):
         with wave.open(io.BytesIO(wav)) as clip:
             duration = clip.getnframes() / clip.getframerate()
         return wav, duration
+    # 3.8 models exhausted (daily quota 100): try the 2.5 model with a
+    # per-agent PREBUILT voice (own quota, verified working). This keeps
+    # good, distinct Gemini voices instead of falling to MeloTTS.
+    if prebuilt_voice:
+        _pb = _gemini_synthesize_prebuilt_voice(root, prebuilt_voice, text)
+        if _pb is not None:
+            return _pb
     raise last_error or RuntimeError('Gemini voice synthesis failed.')
+
+
+def _gemini_synthesize_prebuilt_voice(root, prebuilt_voice, text):
+    """One TTS chunk via gemini-2.5-flash-preview-tts with a prebuilt
+    voice name. Returns (wav_bytes, duration) or None on any failure."""
+    try:
+        key = _gemini_api_key(root)
+        if not key:
+            return None
+        body = json.dumps({
+            'contents': [{'parts': [{'text': text}]}],
+            'generationConfig': {
+                'responseModalities': ['AUDIO'],
+                'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': prebuilt_voice}}},
+            },
+        }).encode()
+        payload = None
+        for _attempt, _delay in ((0, 0.0), (1, 1.0), (2, 2.0)):
+            if _delay:
+                import time as _time
+                _time.sleep(_delay)
+            req = urllib.request.Request(
+                'https://generativelanguage.googleapis.com/v1beta/models/'
+                'gemini-2.5-flash-preview-tts:generateContent',
+                data=body,
+                headers={'Content-Type': 'application/json', 'x-goog-api-key': key,
+                         'User-Agent': 'OnyxAndInkStaff/1.0'},
+                method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    payload = json.loads(resp.read())
+                break
+            except urllib.error.HTTPError as e:
+                # 429 = quota/rate limit; 400 is often the transient
+                # "tried to generate text" quirk -- retry both.
+                if e.code in (400, 429):
+                    continue
+                return None
+            except Exception:
+                return None
+        if payload is None:
+            return None
+        parts = ((payload.get('candidates') or [{}])[0].get('content') or {}).get('parts') or []
+        blob = next((p.get('inlineData') for p in parts if p.get('inlineData')), None)
+        if not blob or not blob.get('data'):
+            return None
+        wav = base64.b64decode(blob['data'])
+        if wav[:4] != b'RIFF':
+            return None
+        with wave.open(io.BytesIO(wav)) as clip:
+            duration = clip.getnframes() / clip.getframerate()
+        return wav, duration
+    except Exception:
+        return None
+
+
+def _edge_tts_synthesize(root, agent, text):
+    """Render text with Edge TTS (Microsoft neural voice, no key/quota).
+    Returns (wav_bytes, duration) or None on any failure."""
+    try:
+        import asyncio as _asyncio
+        import edge_tts as _edge
+        import subprocess as _sp
+        import tempfile as _tf
+        voice = EDGE_VOICES.get(agent) or 'en-US-AriaNeural'
+        async def _render():
+            chunks = []
+            async for piece in _edge.Communicate(text, voice).stream():
+                if piece.get('type') == 'audio':
+                    chunks.append(piece['data'])
+            return b''.join(chunks)
+        mp3 = _asyncio.run(_render())
+        if not mp3 or len(mp3) < 100:
+            return None
+        with _tf.NamedTemporaryFile(suffix='.mp3', delete=False) as f:
+            f.write(mp3)
+            mp3_path = f.name
+        wav_path = mp3_path + '.wav'
+        try:
+            _sp.run(['ffmpeg', '-y', '-v', 'error', '-i', mp3_path,
+                     '-ar', '24000', '-ac', '1', '-f', 'wav', wav_path],
+                    check=True, timeout=30)
+            with open(wav_path, 'rb') as fh:
+                wav = fh.read()
+            with wave.open(io.BytesIO(wav)) as clip:
+                duration = clip.getnframes() / clip.getframerate()
+            return wav, duration
+        finally:
+            import os as _os
+            for p in (mp3_path, wav_path):
+                try:
+                    _os.unlink(p)
+                except Exception:
+                    pass
+    except Exception:
+        return None
 
 
 def _speak_gemini(root, agent, chunks, voice_id, profile):
@@ -265,7 +401,7 @@ def _speak_gemini(root, agent, chunks, voice_id, profile):
     wavs = []
     duration = 0.0
     for piece in chunks:
-        wav, piece_duration = _gemini_synthesize_chunk(root, voice_id, piece)
+        wav, piece_duration = _gemini_synthesize_chunk(root, voice_id, piece, prebuilt_voice=PREBUILT_VOICES.get(agent))
         wavs.append(wav)
         duration += piece_duration
     combined, _params = _concat_wav(wavs)
@@ -273,6 +409,32 @@ def _speak_gemini(root, agent, chunks, voice_id, profile):
     return {'data': ogg, 'format': 'OGG', 'duration_seconds': round(duration, 2),
             'provider': 'Gemini text-to-speech',
             'voice': profile}
+
+
+
+def _pitch_shift_wav(wav_data, factor):
+    """Shift the pitch of a WAV by `factor` (1.0 = unchanged) via ffmpeg
+    asetrate, preserving duration with atempo. Used so the single-voice
+    MeloTTS fallback still sounds distinct per agent."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        raise RuntimeError('ffmpeg is not installed.')
+    with tempfile.TemporaryDirectory() as d:
+        inp = Path(d) / 'in.wav'
+        out = Path(d) / 'out.wav'
+        inp.write_bytes(wav_data)
+        # asetrate raises pitch (and speed); atempo restores the speed.
+        filt = 'asetrate=44100*%s,aresample=44100,atempo=1/%s' % (factor, factor)
+        r = subprocess.run([ffmpeg, '-y', '-v', 'error', '-i', str(inp),
+                            '-af', filt, str(out)],
+                           capture_output=True, timeout=60)
+        if r.returncode != 0 or not out.exists():
+            raise RuntimeError('ffmpeg pitch shift failed.')
+        return out.read_bytes()
 
 
 def speak(root, agent, text):
@@ -292,20 +454,57 @@ def speak(root, agent, text):
         raise ValueError('Voice message is too long to render.')
     profile = load_profiles(root)[agent]
     voice_id = profile.get('gemini_voice_id') or ''
+    # Edge TTS is PRIMARY (Nov 13, James's call): free, no quota, distinct
+    # per agent, and he likes it better than the Gemini designed voices.
+    # Gemini is the fallback if Edge ever fails.
+    try:
+        from staff.media_tools import convert_audio as _convert_audio
+    except ImportError:
+        from media_tools import convert_audio as _convert_audio
+    try:
+        _edge_wavs = []
+        _edge_duration = 0.0
+        _edge_ok = True
+        for _piece in chunks:
+            _r = _edge_tts_synthesize(root, agent, _piece)
+            if _r is None:
+                _edge_ok = False
+                break
+            _edge_wavs.append(_r[0])
+            _edge_duration += float(_r[1] or 0)
+        if _edge_ok and _edge_wavs:
+            _combined, _params = _concat_wav(_edge_wavs)
+            _ogg = _convert_audio(_combined, 'ogg')
+            return {'data': _ogg, 'format': 'OGG',
+                    'duration_seconds': round(_edge_duration, 2),
+                    'provider': 'Edge TTS',
+                    'voice': profile}
+    except Exception:
+        pass
     if voice_id:
         try:
             return _speak_gemini(root, agent, chunks, voice_id, profile)
-        except Exception:  # noqa: BLE001 - Gemini failure falls back to MeloTTS by design
+        except Exception:  # noqa: BLE001 - Gemini failure falls back by design
             pass
     try:
         from staff.media_tools import generate_audio, convert_audio
     except ImportError:
         from media_tools import generate_audio, convert_audio
+    # MeloTTS fallback pitch (Nov 13): Cloudflare melotts has a single
+    # voice, so shift it per agent or all four sound identical when
+    # Gemini is throttled. Morgan is the baseline.
+    _melotts_pitch = {'Morgan': 1.0, 'Avery': 1.10, 'Jordan': 0.92, 'Cameron': 1.20}.get(agent, 1.0)
     wavs = []
     duration = 0.0
     for piece in chunks:
         rendered = generate_audio(root, piece)
-        wavs.append(rendered['data'])
+        wav = rendered['data']
+        if _melotts_pitch != 1.0:
+            try:
+                wav = _pitch_shift_wav(wav, _melotts_pitch)
+            except Exception:
+                pass
+        wavs.append(wav)
         duration += float(rendered.get('duration_seconds') or 0)
     combined, _params = _concat_wav(wavs)
     ogg = convert_audio(combined, 'ogg')

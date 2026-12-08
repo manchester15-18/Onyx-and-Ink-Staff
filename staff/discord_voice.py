@@ -35,7 +35,21 @@ STAFF = ("Morgan", "Avery", "Jordan", "Cameron")
 CALL_SUFFIX = (
     "You are speaking in a live voice call. Keep your reply short and "
     "conversational, under about 120 words, plain spoken text, no "
-    "formatting or lists."
+    "formatting or lists. Never read a tool or action result out loud: "
+    "if you used a tool, the full result is posted in the text channel, "
+    "so just say it is there instead of repeating it. "
+    "A meeting is a structured voice call you lead: you open with the "
+    "topic, ask each agent for a short update in turn by name, thank "
+    "each one, and close with a one-sentence summary and next steps. "
+    "Morgan runs meetings; the other agents give updates when asked. "
+    "A brief is a short spoken status summary, about 30 to 60 seconds: "
+    "what is done, what is blocked, and what is next, for one topic. "
+    "When James asks for a brief, give it in your own words from what "
+    "you know, and say plainly what you do not know instead of guessing. "
+    "You can share files in the call: if James asks you to share or show "
+    "a slide, doc, sheet, image or design, say you will post it in chat "
+    "and it will appear there; during a presentation, say next slide to "
+    "advance, previous slide to go back, or go to slide N to jump."
 )
 INTERRUPTION_NOTE = (
     "Your previous reply was cut off because the user spoke over you. "
@@ -61,6 +75,14 @@ STAFF_BOT_IDS = {
     '1566084814824538333': 'Avery',
     '1559988287333203970': 'Jordan',
     '1566084948249673819': 'Cameron',
+}
+
+# Humans an agent can call on Discord voice (Nov 13, 2026): James the CEO
+# and Jaunee the VP. A bot cannot ring a user, so the bridge joins the
+# agent(s) to the voice channel and DMs the person an invitation to join.
+HUMAN_VOICE_IDS = {
+    'James': '810500798655102976',
+    'Jaunee': '1563607455810715681',
 }
 
 VOICE_AGENT_TURN_CAP = 12
@@ -118,6 +140,104 @@ def is_no_speech_note(transcript):
     """True for a spoken 'I couldn't understand' note (v13.3)."""
     text = (transcript or '').lower()
     return any(p in text for p in NO_SPEECH_PATTERNS)
+
+
+
+# --- Voice sharing / presenting (Nov 13, 2026) ---
+_SHARE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.pptx',
+               '.ppt', '.docx', '.doc', '.xlsx', '.xls', '.csv', '.mp3',
+               '.mp4', '.mov', '.svg', '.txt', '.md'}
+_SHARE_DIRS = ('work', 'reports', 'work/artifacts')
+
+
+def find_shareable_file(root, name):
+    """Find a shareable file by (partial) name in the known folders.
+
+    Searches work/, reports/ and work/artifacts/ for a file whose name
+    contains `name` (case-insensitive) with a shareable extension.
+    Prefers an exact-name match, then the shortest path. Returns a
+    pathlib.Path or None. Also returns a directory (a slide deck folder)
+    when the name matches a folder containing slide images.
+    """
+    from pathlib import Path as _Path
+    import re as _re
+    root = _Path(root)
+    needle = _re.sub(r'[^a-z0-9]+', ' ', str(name or '').lower()).strip()
+    if not needle:
+        return None
+    words = [w for w in needle.split() if len(w) > 1]
+    best = None
+    best_score = -1
+    for rel in _SHARE_DIRS:
+        base = root / rel
+        if not base.exists():
+            continue
+        for p in base.rglob('*'):
+            if p.is_dir():
+                slides = list_deck_slides(p)
+                if slides and needle in _re.sub(r'[^a-z0-9]+', ' ', p.name.lower()):
+                    return p
+                continue
+            if p.suffix.lower() not in _SHARE_EXTS:
+                continue
+            lname = _re.sub(r'[^a-z0-9]+', ' ', p.stem.lower()).strip()
+            if needle == lname:
+                return p
+            score = sum(1 for w in words if w in lname)
+            if score and score == len(words):
+                # All words present: prefer the shortest, most exact path.
+                s = score * 100 - len(str(p))
+                if s > best_score:
+                    best_score, best = s, p
+    return best
+
+
+def list_deck_slides(dirpath):
+    """Slide images inside a folder, sorted by name (a presentation deck)."""
+    from pathlib import Path as _Path
+    p = _Path(dirpath)
+    if not p.is_dir():
+        return []
+    imgs = [q for q in sorted(p.iterdir())
+            if q.is_file() and q.suffix.lower() in {'.png', '.jpg', '.jpeg', '.webp'}]
+    return imgs
+
+
+def _parse_share_command(transcript):
+    """Parse a voice share/present command. Returns (kind, arg) or None.
+
+    kinds: 'share' (name), 'present' (name), 'next', 'prev', 'goto' (n).
+    """
+    import re as _re
+    t = (transcript or '').strip().lower()
+    m = _re.search(r'\b(?:go to|jump to)\s+slide\s+(\d+)', t)
+    if m:
+        return ('goto', int(m.group(1)))
+    m = _re.search(r'\bslide\s+(\d+)\s*$', t)
+    if m and _re.search(r'\b(?:show|go|open)\b', t):
+        return ('goto', int(m.group(1)))
+    if _re.search(r'\bnext\s+slide\b', t):
+        return ('next', None)
+    if _re.search(r'\b(?:previous|prev|last)\s+slide\b', t) or _re.search(r'\bgo\s+back\b.*\bslide\b', t):
+        return ('prev', None)
+    m = _re.search(r'\b(?:present|start)\b[^.]{0,40}?\b(?:presentation|deck|slideshow)\b\s*(?:on|about|for|called)?\s*(.*)', t)
+    if m:
+        name = (m.group(1) or '').strip(' .!,?')
+        return ('present', name)
+    m = _re.search(r'\bpresent\b\s+(?:the\s+)?(.{2,80})$', t)
+    if m:
+        return ('present', m.group(1).strip(' .!,?'))
+    m = _re.search(r'\b(?:share|show|send|post)\b\s+(?:me\s+)?(?:the\s+)?(.{2,80})$', t)
+    if m:
+        name = m.group(1).strip(' .!,?')
+        # Not a share if it is a creation request (handled by the design
+        # tool path instead): "show me five tumbler designs".
+        if _re.search(r'\b(?:five|\d+)\b.*\bdesign', name):
+            return None
+        if _re.search(r'^(a|an|some|five|new)\b.*\bdesign', name):
+            return None
+        return ('share', name)
+    return None
 
 
 def voice_tool_intent(transcript):
@@ -562,7 +682,7 @@ def stream_tts_pcm_chunks(root, agent, sentence):
     Discord frames. Falls back to flash-tts on 404 only.
     """
     import base64 as _b64
-    from staff.voice import _gemini_api_key, load_profiles
+    from staff.voice import _gemini_api_key, load_profiles, PREBUILT_VOICES, _edge_tts_synthesize
     key = _gemini_api_key(root)
     if not key:
         raise RuntimeError("Gemini API key is not configured.")
@@ -577,17 +697,53 @@ def stream_tts_pcm_chunks(root, agent, sentence):
         },
     }).encode()
     last_error = None
+    # Edge TTS is PRIMARY (Nov 13, James's call): free, no quota, distinct
+    # per agent. Render the whole sentence, then yield it as 24 kHz PCM
+    # chunks like Gemini. Gemini is the fallback if Edge ever fails.
+    try:
+        _edge = _edge_tts_synthesize(root, agent, sentence)
+    except Exception:
+        _edge = None
+    if _edge is not None:
+        _wav, _dur = _edge
+        import io as _io2
+        import wave as _wave2
+        with _wave2.open(_io2.BytesIO(_wav)) as _clip:
+            _frames = _clip.readframes(_clip.getnframes())
+        _chunk_bytes = 960 * 2  # 20 ms at 24 kHz, 16-bit mono
+        _total = 0
+        for _i in range(0, len(_frames), _chunk_bytes):
+            _piece = _frames[_i:_i + _chunk_bytes]
+            _total += len(_piece)
+            yield _piece
+        _LAST_TTS_STREAM.update({"model": "edge-tts", "chunks": max(1, _total // _chunk_bytes), "pcm_bytes": _total, "finish": "edge"})
+        return
     for model in ("gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"):
         req = urllib.request.Request(
             "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":streamGenerateContent?alt=sse",
             data=body, headers={"Content-Type": "application/json", "x-goog-api-key": key},
             method="POST")
-        try:
-            resp = urllib.request.urlopen(req, timeout=60)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                last_error = RuntimeError("Gemini TTS model not found: " + model)
-                continue
+        resp = None
+        for _attempt, _delay in ((0, 0.0), (1, 1.0), (2, 2.0), (3, 4.0)):
+            if _delay:
+                import time as _time
+                _time.sleep(_delay)
+            try:
+                resp = urllib.request.urlopen(req, timeout=60)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    # Transient rate limit: back off and retry the SAME
+                    # model so the agent keeps its designed voice instead
+                    # of falling through to the single-voice MeloTTS.
+                    last_error = RuntimeError("Gemini TTS failed (HTTP 429).")
+                    continue
+                if e.code == 404:
+                    last_error = RuntimeError("Gemini TTS model not found: " + model)
+                    break
+                raise
+        if resp is None:
+            continue
             raise RuntimeError("Gemini TTS failed (HTTP %s)." % e.code)
         chunks = 0
         pcm_total = 0
@@ -620,7 +776,134 @@ def stream_tts_pcm_chunks(root, agent, sentence):
             raise RuntimeError("Gemini TTS failed (HTTP %s)." % e.code)
         _LAST_TTS_STREAM.update({"model": model, "chunks": chunks, "pcm_bytes": pcm_total, "finish": finish})
         return
+    # 3.8 models exhausted (daily quota 100): try the 2.5 model with the
+    # agent's prebuilt voice (own quota, verified working) before giving
+    # up to MeloTTS.
+    _prebuilt = PREBUILT_VOICES.get(agent)
+    if _prebuilt:
+        _pb_body = json.dumps({
+            "contents": [{"parts": [{"text": sentence}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": _prebuilt}}},
+            },
+        }).encode()
+        for _attempt, _delay in ((0, 0.0), (1, 1.0), (2, 2.0)):
+            if _delay:
+                import time as _time
+                _time.sleep(_delay)
+            _pb_req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:streamGenerateContent?alt=sse",
+                data=_pb_body, headers={"Content-Type": "application/json", "x-goog-api-key": key},
+                method="POST")
+            try:
+                _pb_resp = urllib.request.urlopen(_pb_req, timeout=60)
+                break
+            except urllib.error.HTTPError as _pb_e:
+                # 429 = quota; 400 is often the transient "tried to
+                # generate text" quirk -- retry both.
+                if _pb_e.code in (400, 429):
+                    _pb_resp = None
+                    continue
+                _pb_resp = None
+                break
+            except Exception:
+                _pb_resp = None
+                break
+        if _pb_resp is not None:
+            _chunks = 0
+            _pcm_total = 0
+            _finish = None
+            try:
+                for _raw in _pb_resp:
+                    _line = _raw.decode("utf-8", "ignore").strip()
+                    if not _line.startswith("data:"):
+                        continue
+                    _payload = _line[5:].strip()
+                    if _payload == "[DONE]":
+                        break
+                    try:
+                        _obj = json.loads(_payload)
+                    except ValueError:
+                        continue
+                    _cands = _obj.get("candidates") or []
+                    if _cands:
+                        _finish = _cands[0].get("finishReason")
+                    _parts = ((_cands[0].get("content") or {}) if _cands else {}).get("parts") or []
+                    for _part in _parts:
+                        _blob = _part.get("inlineData")
+                        if _blob and _blob.get("data"):
+                            _pcm = _b64.b64decode(_blob["data"])
+                            _chunks += 1
+                            _pcm_total += len(_pcm)
+                            yield _pcm
+            except urllib.error.HTTPError as e:
+                raise RuntimeError("Gemini TTS failed (HTTP %s)." % e.code)
+            _LAST_TTS_STREAM.update({"model": "gemini-2.5-flash-preview-tts", "chunks": _chunks, "pcm_bytes": _pcm_total, "finish": _finish})
+            return
+    # Edge TTS (Nov 13): free, no quota, distinct per agent. Render the
+    # whole sentence, then yield it as 24 kHz PCM chunks like Gemini.
+    try:
+        _edge = _edge_tts_synthesize(root, agent, sentence)
+    except Exception:
+        _edge = None
+    if _edge is not None:
+        _wav, _dur = _edge
+        import io as _io
+        import wave as _wave
+        with _wave.open(_io.BytesIO(_wav)) as _clip:
+            _rate = _clip.getframerate()
+            _frames = _clip.readframes(_clip.getnframes())
+        # Edge renders at 24 kHz mono (matching Gemini's stream rate).
+        _chunk_bytes = 960 * 2  # 20 ms at 24 kHz, 16-bit mono
+        _total = 0
+        for _i in range(0, len(_frames), _chunk_bytes):
+            _piece = _frames[_i:_i + _chunk_bytes]
+            _total += len(_piece)
+            yield _piece
+        _LAST_TTS_STREAM.update({"model": "edge-tts", "chunks": max(1, _total // _chunk_bytes), "pcm_bytes": _total, "finish": "edge"})
+        return
     raise last_error or RuntimeError("Gemini TTS failed.")
+
+
+# Voice topic routing (Nov 13): same keyword sets as the staff floor, so
+# an unnamed turn goes to the agent whose department it belongs to.
+_VOICE_TOPIC_KEYWORDS = {
+    'Cameron': [r'\brefund\b', r'\bprivacy\b', r'\blegal\b',
+                r'\bpolic(?:y|ies)\b', r'\bcontract\b', r'\bcompliance\b',
+                r'\bhiring\b', r'\bemployee\b', r'\bhandbook\b',
+                r'\breturn policy\b', r'\bshipping policy\b',
+                r'\bterms of service\b', r'\bhr\b'],
+    'Jordan': [r'\bwebsite\b', r'\bgithub\b', r'\bcloudflare\b',
+               r'\bpreview\b', r'\bstorefront\b', r'\bcheckout\b',
+               r'\bsquare\b', r'\bdomain\b', r'\bdeploy\b',
+               r'\bcountdown\b', r'\brepo\b', r'\bcodebase\b',
+               r'\bbug\b', r'\bsite\b'],
+    'Avery': [r'\bdesign\b', r'\btumbler\b', r'\bwrap\b', r'\bmockup\b',
+              r'\bvisual\b', r'\bcolou?rs?\b', r'\bart\b', r'\bartworks?\b',
+              r'\bmarketing\b', r'\bphoto\b', r'\bpicture\b',
+              r'\bgraphic\b', r'\bpng\b', r'\bjpg\b', r'\bimage\b'],
+    'Morgan': [r'\blaunch\b', r'\boperations?\b', r'\bstatus\b',
+               r'\bschedule\b', r'\bteam\b', r'\bmeeting\b',
+               r'\bplan\b', r'\bprogress\b', r'\bupdate\b',
+               r'\blooking\b', r'\beverything\b', r'\btrack\b',
+               r'\bworking\b', r'\bwork\b'],
+}
+
+
+def _voice_topic_winner(text, agents_in_channel):
+    scores = {}
+    for agent, patterns in _VOICE_TOPIC_KEYWORDS.items():
+        if agent not in agents_in_channel:
+            continue
+        hits = sum(1 for pattern in patterns if re.search(pattern, text, re.I))
+        if hits:
+            scores[agent] = hits
+    if not scores:
+        return None
+    best = max(scores.values())
+    winners = [agent for agent, score in scores.items() if score == best]
+    return winners[0] if len(winners) == 1 else None
 
 
 def decide_voice_answer(agents_in_channel, self_agent, transcript, last_agent):
@@ -630,8 +913,11 @@ def decide_voice_answer(agents_in_channel, self_agent, transcript, last_agent):
     answers only when named; an everyone/whole-team turn is
     answered by all (serialised by the floor lock in _answer,
     so they speak one after another, never over each other);
-    an unnamed turn goes to the agent who spoke last, else the
-    first agent in canonical order (Morgan first).
+    an unnamed turn goes to the agent whose department the topic
+    belongs to (design->Avery, site->Jordan, policy->Cameron,
+    ops->Morgan); with no clear topic it goes to the agent who
+    spoke last, else the first agent in canonical order
+    (Morgan first).
     """
     if len(agents_in_channel) <= 1:
         return True
@@ -641,6 +927,9 @@ def decide_voice_answer(agents_in_channel, self_agent, transcript, last_agent):
         return self_agent in named
     if re.search(r"\b(everyone|everybody|all of you|all agents|whole team|each of you)\b", text):
         return True
+    topic = _voice_topic_winner(text, agents_in_channel)
+    if topic:
+        return self_agent == topic
     if last_agent and last_agent in agents_in_channel:
         return self_agent == last_agent
     return self_agent == agents_in_channel[0]
@@ -767,8 +1056,14 @@ class TurnTracker:
             # Agent audio tail must not seed the next turn's pre-roll.
             self.pre_roll.clear()
 
-    def feed(self, pcm16k, now=None):
-        """Feed 16 kHz mono bytes; returns a list of (event, payload)."""
+    def feed(self, pcm16k, now=None, speaker_is_human=True):
+        """Feed 16 kHz mono bytes; returns a list of (event, payload).
+
+        speaker_is_human: only human speech can barge in. Another
+        agent's speech while this agent is playing is ignored for
+        barge purposes -- the agent finishes its sentence, and the
+        peer's ongoing speech starts a new turn via the idle path.
+        """
         now = now if now is not None else time.monotonic()
         self.last_feed_time = now
         events = []
@@ -780,7 +1075,7 @@ class TurnTracker:
             self.pre_roll.append(frame)
             in_grace = self.playing and (now - self.play_started) < self.grace_seconds
             just_barged = False
-            if self.playing and not in_grace and not self.barged:
+            if self.playing and not in_grace and not self.barged and speaker_is_human:
                 if speech:
                     self.barge_speech += 1
                     self.barge_pcm += frame
@@ -911,6 +1206,19 @@ class VoiceSession:
         self.channel = None
         self.human_ids = set()
         self.peer_agent_ids = set()
+        # Humans already greeted in this call (Nov 13, 2026): an agent who
+        # joins to call a human greets an empty room, because the human
+        # arrives after the join greeting. When the human then joins,
+        # _on_voice_state_update greets them by name, once per human.
+        self._greeted_humans = set()
+        # Meeting conductor state (Nov 13): set by the supervisor when
+        # this agent joins as a meeting leader.
+        self.meeting_topic = None
+        self.meeting_agents = []
+        self.meeting_updated = set()
+        # Presentation state (Nov 13): {'title', 'slides', 'index'} while
+        # this agent is presenting a deck in the call.
+        self.presentation = None
         self.tool_requests = []
         self.autonomous = False
         self.autonomous_started_at = None
@@ -984,6 +1292,89 @@ class VoiceSession:
                 break
         return posted
 
+
+    def _post_file(self, path, caption=''):
+        """Post a file to the call's text channel (multipart, like the
+        bridge). Returns True on success, False otherwise."""
+        import json as _json
+        from pathlib import Path as _Path
+        token = None
+        try:
+            token = self.supervisor.token(self.agent)
+        except Exception:
+            token = None
+        if not token:
+            try:
+                token = self.supervisor.bridge.token(self.agent)
+            except Exception:
+                token = None
+        if not token or not self.text_channel:
+            return False
+        try:
+            import requests as _requests
+            p = _Path(path)
+            if not p.exists():
+                return False
+            with p.open('rb') as stream:
+                resp = _requests.post(
+                    "https://discord.com/api/v10/channels/" + str(self.text_channel) + "/messages",
+                    headers={"Authorization": "Bot " + token, "User-Agent": "OnyxAndInkStaff/1.0"},
+                    files={'files[0]': (p.name, stream)},
+                    data={'payload_json': _json.dumps({'content': (caption or ('shared a file: ' + p.name))[:2000], 'allowed_mentions': {'parse': []}})},
+                    timeout=35)
+            return resp.status_code in (200, 201)
+        except Exception:
+            return False
+
+    def share_file(self, path, caption=''):
+        """Share one file to the call's text channel. Logs voice_share."""
+        from pathlib import Path as _Path
+        ok = self._post_file(path, caption or ('shared a file: ' + _Path(path).name))
+        self._debug('voice_share', {'file': _Path(path).name, 'ok': ok})
+        return ok
+
+    def start_presentation(self, title, slide_paths):
+        """Begin presenting a deck: post slide 1 and track the index."""
+        from pathlib import Path as _Path
+        slides = [str(s) for s in (slide_paths or [])]
+        if not slides:
+            return None
+        self.presentation = {'title': title or 'Presentation', 'slides': slides, 'index': 0}
+        self.show_slide(0)
+        return (1, len(slides))
+
+    def show_slide(self, index):
+        """Post the slide at `index` (0-based) and update the position."""
+        from pathlib import Path as _Path
+        pres = getattr(self, 'presentation', None)
+        if not pres or not pres.get('slides'):
+            return None
+        idx = max(0, min(int(index), len(pres['slides']) - 1))
+        pres['index'] = idx
+        path = pres['slides'][idx]
+        caption = 'Slide %d of %d: %s' % (idx + 1, len(pres['slides']), pres.get('title') or '')
+        self._post_file(path, caption)
+        self._debug('voice_slide', {'slide': idx + 1, 'of': len(pres['slides']), 'file': _Path(path).name})
+        return (idx + 1, len(pres['slides']))
+
+    def next_slide(self):
+        """Advance one slide; returns (n, total) or None at the end."""
+        pres = getattr(self, 'presentation', None)
+        if not pres or not pres.get('slides'):
+            return None
+        if pres['index'] + 1 >= len(pres['slides']):
+            return None
+        return self.show_slide(pres['index'] + 1)
+
+    def prev_slide(self):
+        """Go back one slide; returns (n, total) or None at the start."""
+        pres = getattr(self, 'presentation', None)
+        if not pres or not pres.get('slides'):
+            return None
+        if pres['index'] <= 0:
+            return None
+        return self.show_slide(pres['index'] - 1)
+
     async def start(self):
         import discord
         from discord import opus
@@ -1009,6 +1400,180 @@ class VoiceSession:
         # decrypt() for incoming packets, before Opus decode, and
         # fall back to the raw bytes if DAVE is off or decrypt
         # fails, so non-DAVE behaviour is unchanged.
+        # MLS message diagnostic (Nov 13): log every binary frame on the
+        # voice WebSocket so we can see whether Discord sends the
+        # Welcome/Commit/Proposals messages that advance the DAVE epoch.
+        try:
+            from discord.gateway import DiscordVoiceWebSocket as _DVS
+            if not getattr(_DVS, '_onyx_mls_logged', False):
+                _orig_rbm = _DVS.received_binary_message
+
+                async def _logged_rbm(self, msg):
+                    import json as _json
+                    import time as _time
+                    _op = msg[2] if len(msg) > 2 else None
+                    _names = {25: 'MLS_EXTERNAL_SENDER', 26: 'MLS_KEY_PACKAGE', 27: 'MLS_PROPOSALS', 28: 'MLS_COMMIT_WELCOME', 29: 'MLS_ANNOUNCE_COMMIT_TRANSITION', 30: 'MLS_WELCOME', 31: 'MLS_INVALID_COMMIT_WELCOME'}
+                    _rec = {'time': _time.time(), 'agent': 'Morgan', 'kind': 'mls_msg', 'op': _op, 'op_name': _names.get(_op, 'unknown'), 'len': len(msg)}
+                    try:
+                        with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                            _f.write(_json.dumps(_rec) + '\n')
+                    except Exception:
+                        pass
+                    _result = await _orig_rbm(self, msg)
+                    # DAVE FIX (Nov 13): discord.py never calls
+                    # prepare_transition on the session, so the new keys are
+                    # never adopted and `ready` stays False. Call it here
+                    # after a Welcome / Commit is processed.
+                    try:
+                        if _op in (29, 30):
+                            import struct as _struct
+                            _tid = _struct.unpack_from('>H', msg, 3)[0]
+                            _conn2 = getattr(self, '_connection', None)
+                            _sess2 = getattr(_conn2, 'dave_session', None) if _conn2 else None
+                            if _sess2 is not None:
+                                _pv = getattr(_conn2, 'dave_protocol_version', 1)
+                                _sess2.prepare_transition(_tid, _pv)
+                                import json as _json2
+                                with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                                    _f.write(_json2.dumps({'time': __import__('time').time(), 'agent': 'Morgan', 'kind': 'dave_prepare_transition', 'transition_id': _tid, 'protocol_version': _pv}) + '\n')
+                    except Exception as _e:
+                        try:
+                            import json as _json3
+                            with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                                _f.write(_json3.dumps({'time': __import__('time').time(), 'agent': 'Morgan', 'kind': 'dave_prepare_transition_failed', 'error': str(_e)[:200]}) + '\n')
+                        except Exception:
+                            pass
+                    # After processing, log the DAVE session state so we can
+                    # see whether this message advanced the epoch / ready.
+                    try:
+                        _conn = getattr(self, '_connection', None)
+                        _sess = getattr(_conn, 'dave_session', None) if _conn else None
+                        _after = {'time': _time.time(), 'agent': 'Morgan', 'kind': 'mls_after', 'op': _op, 'op_name': _names.get(_op, 'unknown')}
+                        if _sess is not None:
+                            try:
+                                _after['dave_ready'] = _sess.ready
+                            except Exception:
+                                _after['dave_ready'] = None
+                            try:
+                                _after['dave_epoch'] = _sess.epoch
+                            except Exception:
+                                _after['dave_epoch'] = None
+                            try:
+                                _after['dave_users'] = [str(u) for u in (_sess.get_user_ids() or [])]
+                            except Exception:
+                                _after['dave_users'] = None
+                            try:
+                                _after['dave_status'] = str(_sess.status)
+                            except Exception:
+                                _after['dave_status'] = None
+                        else:
+                            _after['dave_session'] = None
+                        with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                            _f.write(_json.dumps(_after) + '\n')
+                    except Exception:
+                        pass
+                    return _result
+
+                _DVS.received_binary_message = _logged_rbm
+                _DVS._onyx_mls_logged = True
+                self._debug('mls_logging_on', {'note': 'voice websocket MLS frames will be logged'})
+        except Exception as error:
+            self._debug('mls_logging_failed', {'error': str(error)[:120]})
+        # DAVE FIX (Nov 13): the session reaches epoch 1 with the group
+        # formed, but `ready` stays False, so discord.py sends plaintext
+        # Opus that a DAVE client cannot play (Morgan sounds mute).
+        # Override can_encrypt to trust the epoch + group membership
+        # instead of the `ready` flag.
+        try:
+            from discord.voice_state import VoiceConnectionState as _VCS
+            if not getattr(_VCS, '_onyx_can_enc_fix', False):
+                _orig_can_enc = _VCS.can_encrypt.fget
+
+                def _fixed_can_encrypt(self):
+                    try:
+                        _sess = getattr(self, 'dave_session', None)
+                        if _sess is None:
+                            return False
+                        if getattr(self, 'dave_protocol_version', 0) == 0:
+                            return False
+                        # Trust a real epoch + a multi-member group.
+                        try:
+                            _epoch = _sess.epoch
+                        except Exception:
+                            _epoch = None
+                        if _epoch is not None and _epoch >= 1:
+                            return True
+                        try:
+                            _uids = _sess.get_user_ids() or []
+                        except Exception:
+                            _uids = []
+                        if len(_uids) >= 2:
+                            return True
+                        return _orig_can_enc(self)
+                    except Exception:
+                        return False
+
+                _VCS.can_encrypt = property(_fixed_can_encrypt)
+                _VCS._onyx_can_enc_fix = True
+                self._debug('dave_can_enc_fix', {'note': 'can_encrypt now trusts epoch>=1 / group>=2'})
+        except Exception as error:
+            self._debug('dave_can_enc_fix_failed', {'error': str(error)[:120]})
+        # DAVE FIX (Nov 13): wrap encrypt_opus so a failure falls back to
+        # plaintext instead of killing the whole audio send (which drops
+        # even the green speaking outline).
+        try:
+            import davey as _davey
+            if not getattr(_davey.DaveSession, '_onyx_enc_wrap', False):
+                _orig_encrypt_opus = _davey.DaveSession.encrypt_opus
+
+                def _safe_encrypt_opus(self, data):
+                    try:
+                        return _orig_encrypt_opus(self, data)
+                    except Exception as error:
+                        try:
+                            import json as _json
+                            with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                                _f.write(_json.dumps({'time': __import__('time').time(), 'agent': 'Morgan', 'kind': 'encrypt_opus_failed', 'error': str(error)[:200]}) + '\n')
+                        except Exception:
+                            pass
+                        return data
+
+                _davey.DaveSession.encrypt_opus = _safe_encrypt_opus
+                _davey.DaveSession._onyx_enc_wrap = True
+                self._debug('dave_encrypt_wrap', {'note': 'encrypt_opus falls back to plaintext on failure'})
+        except Exception as error:
+            self._debug('dave_encrypt_wrap_failed', {'error': str(error)[:120]})
+        # DAVE FIX (Nov 13, part 2): discord.py's _execute_transition never
+        # signals the davey session, so the prepared keys are never switched
+        # in. Wrap it to call dave_session.execute_transition.
+        try:
+            from discord.voice_state import VoiceConnectionState as _VCS2
+            if not getattr(_VCS2, '_onyx_exec_trans_fix', False):
+                _orig_exec_trans = _VCS2._execute_transition
+
+                async def _fixed_exec_trans(self, transition_id):
+                    _res = await _orig_exec_trans(self, transition_id)
+                    try:
+                        _sess3 = getattr(self, 'dave_session', None)
+                        if _sess3 is not None:
+                            _ok = _sess3.execute_transition(transition_id)
+                            import json as _json4
+                            with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                                _f.write(_json4.dumps({'time': __import__('time').time(), 'agent': 'Morgan', 'kind': 'dave_execute_transition', 'transition_id': transition_id, 'executed': bool(_ok), 'ready': bool(_sess3.ready)}) + '\n')
+                    except Exception as _e2:
+                        try:
+                            import json as _json5
+                            with open('/app/work/discord-call-debug.jsonl', 'a') as _f:
+                                _f.write(_json5.dumps({'time': __import__('time').time(), 'agent': 'Morgan', 'kind': 'dave_execute_transition_failed', 'error': str(_e2)[:200]}) + '\n')
+                        except Exception:
+                            pass
+                    return _res
+
+                _VCS2._execute_transition = _fixed_exec_trans
+                _VCS2._onyx_exec_trans_fix = True
+                self._debug('dave_exec_trans_fix', {'note': '_execute_transition now signals the davey session'})
+        except Exception as error:
+            self._debug('dave_exec_trans_fix_failed', {'error': str(error)[:120]})
         try:
             from discord.ext.voice_recv.router import PacketDecoder as _PD
             from discord.ext.voice_recv.rtp import OPUS_SILENCE as _SIL
@@ -1025,29 +1590,51 @@ class VoiceSession:
                                 conn = getattr(vc, '_connection', None) if vc else None
                                 sess = getattr(conn, 'dave_session', None) if conn else None
                                 proto = getattr(conn, 'dave_protocol_version', 0) if conn else 0
-                                ready = getattr(sess, 'ready', True) if sess else False
-                                if callable(ready):
-                                    ready = ready()
-                                if sess is not None and proto and ready:
+                                # DAVE fix (Nov 13): do NOT gate on sess.ready.
+                                # `ready` reports whether the bot itself can
+                                # encrypt (its own MLS exchange), not whether
+                                # an incoming packet can be decrypted. Gating
+                                # on it skipped decrypt for every packet while
+                                # the session was still warming up, so DAVE
+                                # ciphertext was decoded as raw Opus (garbage).
+                                # Attempt decrypt whenever a session exists.
+                                if sess is not None and proto:
                                     uid = getattr(self, '_cached_id', None)
                                     if not uid and vc is not None:
                                         try:
                                             uid = vc._get_id_from_ssrc(self.ssrc)
                                         except Exception:
                                             uid = None
+                                        if uid:
+                                            self._cached_id = uid
                                     if uid:
                                         import davey as _davey
-                                        dec = sess.decrypt(uid, _davey.MediaType.audio, data)
+                                        try:
+                                            dec = sess.decrypt(uid, _davey.MediaType.audio, data)
+                                        except Exception as derr:
+                                            # Plaintext Opus (sender not using
+                                            # DAVE) is NOT a failure: the data
+                                            # is already usable. Log once and
+                                            # fall through to Opus decode.
+                                            if 'UnencryptedWhenPassthroughDisabled' in str(derr):
+                                                if not getattr(self, '_dave_plain_logged', False):
+                                                    self._dave_plain_logged = True
+                                                    _dbg('dave_passthrough', {'user_id': uid})
+                                            else:
+                                                if not getattr(self, '_dave_fail_logged', False):
+                                                    self._dave_fail_logged = True
+                                                    _dbg('dave_decrypt_failed', {'error': str(derr)[:120]})
+                                            dec = None
                                         if dec:
                                             packet.decrypted_data = dec
                                             data = dec
                                             if not getattr(self, '_dave_ok_logged', False):
                                                 self._dave_ok_logged = True
                                                 _dbg('dave_decrypt_ok', {'user_id': uid})
-                            except Exception as derr:
-                                if not getattr(self, '_dave_fail_logged', False):
-                                    self._dave_fail_logged = True
-                                    _dbg('dave_decrypt_failed', {'error': str(derr)[:120]})
+                            except Exception:
+                                # DAVE lookup/decrypt setup failed; fall
+                                # through to plain Opus decode below.
+                                pass
                         if packet is not None and getattr(packet, 'decrypted_data', None) == _SIL:
                             return packet, _SPCM
                         return _orig(self, packet)
@@ -1098,9 +1685,27 @@ class VoiceSession:
                 'dave_session': bool(_dave),
                 'dave_ready': getattr(_dave, "ready", None) if _dave else None,
                 'can_encrypt': bool(_can) if _can is not None else None,
+                'voice_endpoint': getattr(_conn, "endpoint", None) if _conn else None,
+                'voice_endpoint_ip': getattr(_conn, "endpoint_ip", None) if _conn else None,
+                'voice_port': getattr(_conn, "voice_port", None) if _conn else None,
+                'voice_ip': getattr(_conn, "ip", None) if _conn else None,
             })
         except Exception as error:
             self._debug('voice_crypto_failed', {'error': str(error)[:120]})
+        # DAVE race fix (Nov 13): wait for the session to become ready
+        # before any audio, so encrypt_opus does not race the handshake.
+        try:
+            _conn = getattr(self.vc, '_connection', None) if self.vc else None
+            _sess = getattr(_conn, 'dave_session', None) if _conn else None
+            _waited = 0.0
+            while _sess is not None and not getattr(_sess, 'ready', False) and _waited < 10.0:
+                await asyncio.sleep(0.5)
+                _waited += 0.5
+                _conn = getattr(self.vc, '_connection', None) if self.vc else None
+                _sess = getattr(_conn, 'dave_session', None) if _conn else None
+            self._debug('dave_ready_wait', {'waited_s': _waited, 'ready': bool(_sess.ready) if _sess is not None else None, 'epoch': getattr(_sess, 'epoch', None) if _sess is not None else None})
+        except Exception as error:
+            self._debug('dave_ready_wait_failed', {'error': str(error)[:120]})
         self._reader_ref = getattr(self.vc, '_reader', None)
         try:
             import logging as _logging
@@ -1182,7 +1787,47 @@ class VoiceSession:
                 if self._tick_count % 25 == 0:
                     try:
                         reader = getattr(self, '_reader_ref', None)
-                        self._debug('reader_state', {**self._vc_state(), 'ssrc_map': {str(k): str(v) for k, v in getattr(self.vc, '_ssrc_to_id', {}).items()}, 'reader_error': str(getattr(reader, 'error', None))[:180] if reader else 'no_reader'})
+                        # DAVE key-exchange diagnostic (Nov 13): log the
+                        # MLS group membership and readiness each tick, so
+                        # we can see whether James ever joins the group.
+                        _dave_info = {}
+                        try:
+                            _conn = getattr(self.vc, '_connection', None) if self.vc else None
+                            _sess = getattr(_conn, 'dave_session', None) if _conn else None
+                            if _sess is not None:
+                                try:
+                                    _uids = _sess.get_user_ids()
+                                except Exception:
+                                    _uids = None
+                                try:
+                                    _epoch = _sess.epoch
+                                except Exception:
+                                    _epoch = None
+                                try:
+                                    _leaf = _sess.own_leaf_index
+                                except Exception:
+                                    _leaf = None
+                                try:
+                                    _can_enc = _sess.can_encrypt
+                                except Exception:
+                                    _can_enc = None
+                                try:
+                                    _can_pass = _sess.can_passthrough
+                                except Exception:
+                                    _can_pass = None
+                                _dave_info = {
+                                    'dave_proto': getattr(_conn, 'dave_protocol_version', None),
+                                    'dave_ready': getattr(_sess, 'ready', None),
+                                    'dave_users': [str(u) for u in (_uids or [])],
+                                    'dave_status': str(getattr(_sess, 'status', None)),
+                                    'dave_epoch': _epoch,
+                                    'dave_leaf': _leaf,
+                                    'dave_can_enc': _can_enc,
+                                    'dave_can_pass': _can_pass,
+                                }
+                        except Exception:
+                            pass
+                        self._debug('reader_state', {**self._vc_state(), 'ssrc_map': {str(k): str(v) for k, v in getattr(self.vc, '_ssrc_to_id', {}).items()}, 'reader_error': str(getattr(reader, 'error', None))[:180] if reader else 'no_reader', **_dave_info})
                     except Exception:
                         pass
                 # Auto-relisten (diagnostics v4): listening flips to
@@ -1230,7 +1875,8 @@ class VoiceSession:
                 self._raw_buffer += pcm48
                 if len(self._raw_buffer) > self._raw_buffer_cap:
                     del self._raw_buffer[:len(self._raw_buffer) - self._raw_buffer_cap]
-                for event, payload in self.tracker.feed(pcm16k):
+                _is_human_speaker = str(user_id) not in STAFF_BOT_IDS
+                for event, payload in self.tracker.feed(pcm16k, speaker_is_human=_is_human_speaker):
                     if event == "barge_in":
                         self._debug('barge_in', {'speech_frames': self.tracker.speech_frames_seen})
                         self.loop.call_soon_threadsafe(self._on_barge)
@@ -1292,16 +1938,22 @@ class VoiceSession:
             return
         self.busy = True
         try:
-            frames, err = await self._play_pcm_stream(
-                stream_tts_pcm_chunks(self.root, self.agent, summary))
-            if frames == 0 and err is not None:
-                raise err
+            # Speak the summary under the floor lock so it cannot cut
+            # across another agent's turn in a multi-agent call.
+            _flock = self.supervisor.voice_floor_lock(self.channel_id)
+            async with _flock:
+                frames, err = await self._play_pcm_stream(
+                    stream_tts_pcm_chunks(self.root, self.agent, summary))
+                if frames == 0 and err is not None:
+                    raise err
         except Exception:
             try:
                 from staff.voice import speak as _speak
                 spoken = await self.loop.run_in_executor(
                     None, lambda: _speak(self.root, self.agent, summary))
-                await self._play(spoken["data"])
+                _flock2 = self.supervisor.voice_floor_lock(self.channel_id)
+                async with _flock2:
+                    await self._play(spoken["data"])
             except Exception:
                 pass
         finally:
@@ -1375,7 +2027,9 @@ class VoiceSession:
                     spoken = await self.loop.run_in_executor(
                         None, lambda: speak(self.root, self.agent, note))
                     self.log("discord-call-reply", note, provider=spoken.get("provider"))
-                    await self._play(spoken["data"])
+                    _flock = self.supervisor.voice_floor_lock(self.channel_id)
+                    async with _flock:
+                        await self._play(spoken["data"])
                 except Exception:
                     pass
                 return
@@ -1395,7 +2049,22 @@ class VoiceSession:
                 self._debug('turn_truncated', {'agent': self.agent})
             if transcript.lower().strip(" .!,?") in STOP_WORDS:
                 return
-            body = transcript + "\n\n" + CALL_SUFFIX
+            # Meeting leader: a peer agent's turn she answers counts as
+            # that agent's update, so the agenda context stays current.
+            if getattr(self, "meeting_topic", None):
+                _peer = STAFF_BOT_IDS.get(str(speaker_id))
+                if _peer and _peer != self.agent:
+                    self.meeting_updated.add(_peer)
+                    try:
+                        self.supervisor.meeting_mark_updated(self.channel_id, _peer)
+                    except Exception:
+                        pass
+            _meeting_ctx = ""
+            try:
+                _meeting_ctx = self.supervisor._meeting_context(self)
+            except Exception:
+                _meeting_ctx = ""
+            body = transcript + "\n\n" + (_meeting_ctx + "\n\n" if _meeting_ctx else "") + CALL_SUFFIX
             if interrupted:
                 body = INTERRUPTION_NOTE + "\n\n" + body
             # v12 multi-agent floor: decide who answers this turn,
@@ -1410,7 +2079,24 @@ class VoiceSession:
                 _last_agent = self.supervisor.voice_floor_last.get(str(self.channel_id))
             except Exception:
                 _last_agent = None
-            if not decide_voice_answer(_agents_in_channel, self.agent, transcript, _last_agent):
+            # Meeting agenda routing: when the leader speaks, the next
+            # agent in the agenda answers -- regardless of transcript
+            # content, because agent TTS degrades through Discord and
+            # the name is often misheard. When a participant speaks
+            # (their update), the leader answers to acknowledge and
+            # move on. Human turns still use the normal routing.
+            _should_answer = None
+            _st = self.supervisor.meeting_state.get(str(self.channel_id))
+            if _st and str(speaker_id) in STAFF_BOT_IDS:
+                _speaker_agent = STAFF_BOT_IDS.get(str(speaker_id))
+                if _speaker_agent == _st.get('leader'):
+                    _next = self.supervisor.meeting_next_responder(self.channel_id)
+                    _should_answer = (self.agent == _next) if _next else False
+                elif getattr(self, "meeting_topic", None):
+                    _should_answer = True
+            if _should_answer is None:
+                _should_answer = decide_voice_answer(_agents_in_channel, self.agent, transcript, _last_agent)
+            if not _should_answer:
                 self._debug('voice_floor_skip', {'agents': _agents_in_channel, 'last': _last_agent})
                 return
             if len(_agents_in_channel) > 1:
@@ -1433,6 +2119,70 @@ class VoiceSession:
                         self.supervisor.voice_agent_turns[_chan_key] = 0
             except Exception:
                 pass
+            # Share / present (Nov 13): "share the X", "next slide",
+            # "go to slide 3", "present the X" are handled directly --
+            # post the file to the call's text channel and speak a short
+            # ack, without the LLM or tool path. A share only fires when
+            # the file actually exists, so creation requests still go
+            # to the design tool path below.
+            _share_cmd = _parse_share_command(transcript)
+            if _share_cmd is not None:
+                _kind, _arg = _share_cmd
+                _ack = None
+                try:
+                    if _kind == 'share':
+                        _found = find_shareable_file(self.root, _arg)
+                        if _found is not None and _found.is_file():
+                            self.share_file(_found)
+                            _ack = "Done. I posted %s in chat." % _found.name
+                        elif _found is not None and _found.is_dir():
+                            _slides = list_deck_slides(_found)
+                            if _slides:
+                                _pos = self.start_presentation(_found.name, _slides)
+                                _ack = "Presenting %s, slide 1 of %d. Say next slide when you are ready." % (_found.name, _pos[1])
+                    elif _kind == 'present':
+                        _found = find_shareable_file(self.root, _arg) if _arg else None
+                        if _found is not None and _found.is_dir():
+                            _slides = list_deck_slides(_found)
+                            if _slides:
+                                _pos = self.start_presentation(_found.name, _slides)
+                                _ack = "Presenting %s, slide 1 of %d. Say next slide when you are ready." % (_found.name, _pos[1])
+                        elif _found is not None and _found.is_file():
+                            self.share_file(_found)
+                            _ack = "Done. I posted %s in chat." % _found.name
+                    elif _kind == 'next':
+                        _pos = self.next_slide()
+                        if _pos:
+                            _ack = "Slide %d of %d." % _pos
+                        else:
+                            _ack = "That was the last slide."
+                    elif _kind == 'prev':
+                        _pos = self.prev_slide()
+                        if _pos:
+                            _ack = "Slide %d of %d." % _pos
+                        else:
+                            _ack = "We are already on the first slide."
+                    elif _kind == 'goto':
+                        _pres = getattr(self, 'presentation', None)
+                        if _pres and _pres.get('slides'):
+                            _pos = self.show_slide(int(_arg) - 1)
+                            _ack = "Slide %d of %d." % _pos
+                except Exception as _share_err:
+                    self._debug('voice_share_failed', {'error': str(_share_err)[:120]})
+                    _ack = None
+                if _ack:
+                    try:
+                        self.supervisor.voice_floor_last[str(self.channel_id)] = self.agent
+                    except Exception:
+                        pass
+                    try:
+                        _frames, _err = await self._play_pcm_stream(
+                            stream_tts_pcm_chunks(self.root, self.agent, _ack))
+                    except Exception:
+                        pass
+                    return
+                # No file/presentation matched: fall through to the normal
+                # path (the LLM/tool path answers, e.g. a design request).
             # v13 voice carries all chat commands: if the turn needs
             # tools (email, slides, docs, reports, files, web, ...),
             # run the full chat.ask tool path first -- the fast
@@ -1494,10 +2244,13 @@ class VoiceSession:
                     _session.log("discord-call-reply", answer, provider="chat tools")
                     posted = _session._post_text_chunked(answer)
                     _session._debug('voice_tool_posted', {'chunks': posted})
+                    # Voice rule (James, Nov 13): never read an action
+                    # result aloud. The full result is already posted in
+                    # the text channel; voice only says it is there.
                     if "http" in answer:
                         summary = "Done. I posted the result and the link in chat."
                     else:
-                        summary = " ".join(split_sentences(answer)[:2]) or "Done."
+                        summary = "Done. I posted the result in chat."
                     try:
                         _session.loop.call_soon_threadsafe(
                             lambda: asyncio.ensure_future(_session._speak_tool_summary(summary)))
@@ -1856,6 +2609,30 @@ class VoiceSession:
             return
         if after.channel is not None and str(after.channel.id) == str(self.channel_id):
             self.human_ids.add(member.id)
+            # Nov 13, 2026: greet a human who joins after the agent. An
+            # agent who joins to call a human greets an empty room, so
+            # the human arrives to silence. Greet them by name, once.
+            if member.id not in self._greeted_humans:
+                self._greeted_humans.add(member.id)
+                try:
+                    name = voice_speaker_for(member.id).split(',')[0]
+                except Exception:
+                    name = ''
+                if not name:
+                    name = str(getattr(member, 'display_name', '') or getattr(member, 'name', '') or 'there').split(',')[0]
+                greeting = "Hey %s, it's %s — glad you could join. Go ahead whenever you're ready." % (name, self.agent)
+                try:
+                    from staff.voice import speak as _speak
+                    spoken = await self.loop.run_in_executor(
+                        None, lambda: _speak(self.root, self.agent, greeting))
+                    # Greet under the floor lock so several agents do not
+                    # greet the same human at once.
+                    _flock = self.supervisor.voice_floor_lock(self.channel_id)
+                    async with _flock:
+                        await self._play(spoken["data"])
+                    self._debug('welcome_greeting', {'human': str(member.id), 'name': name})
+                except Exception:
+                    pass
         if before.channel is not None and str(before.channel.id) == str(self.channel_id):
             if after.channel is None or str(after.channel.id) != str(self.channel_id):
                 self.human_ids.discard(member.id)
@@ -2012,10 +2789,14 @@ class DiscordVoiceSupervisor:
     thread, so sessions are only ever created or removed there.
     """
 
-    def __init__(self, root, chat, stop):
+    def __init__(self, root, chat, stop, bridge=None):
         self.root = Path(root)
         self.chat = chat
         self.stop = stop
+        # The Discord bridge, when the supervisor runs inside it, so the
+        # poller can DM James/Jaunee a voice-call invitation. Optional:
+        # tests construct the supervisor without a bridge.
+        self.bridge = bridge
         self.loop = None
         self.thread = None
         self.sessions = {}
@@ -2023,7 +2804,22 @@ class DiscordVoiceSupervisor:
         self.voice_floor_last = {}
         self.voice_floor_locks = {}
         self.voice_agent_turns = {}
+        self.meeting_state = {}
         self._join_queue_seen = 0
+        self._leave_queue_seen = 0
+        # Multi-agent call fix (Nov 13): serialize joins, dedup in-progress
+        # joins, and persist the queue offset so restarts do not replay.
+        self._joining = set()
+        self._join_lock = None
+        try:
+            _seen_file = self.root / "work" / "voice-join-seen.txt"
+            if _seen_file.exists():
+                self._join_queue_seen = int(_seen_file.read_text().strip() or 0)
+            _leave_seen = self.root / "work" / "voice-leave-seen.txt"
+            if _leave_seen.exists():
+                self._leave_queue_seen = int(_leave_seen.read_text().strip() or 0)
+        except Exception:
+            pass
 
     def voice_agents_in_channel(self, channel_id):
         order = ["Morgan", "Avery", "Jordan", "Cameron"]
@@ -2060,7 +2856,7 @@ class DiscordVoiceSupervisor:
         if self.loop is not None:
             self.loop.call_soon_threadsafe(self._drain)
 
-    def request_autonomous_join(self, agents, guild_id, channel_id, reason="", text_channel=None):
+    def request_autonomous_join(self, agents, guild_id, channel_id, reason="", text_channel=None, meeting_topic=None, meeting_leader=None, autonomous=True):
         """Join agents on their own, from a file-queue request.
 
         Agent cycles (which run outside the bridge process) cannot
@@ -2070,7 +2866,13 @@ class DiscordVoiceSupervisor:
         the in-process version for bridge/dashboard callers.
         """
         for agent in agents:
-            self.request_join(agent, guild_id, channel_id, text_channel, autonomous=True, reason=reason)
+            # Meeting leader info rides on the join request queue item.
+            _meeting = None
+            if meeting_topic and agent == meeting_leader:
+                _meeting = (meeting_topic, list(agents))
+            self.requests.put(("join", agent, guild_id, channel_id, text_channel, bool(autonomous), reason, _meeting))
+            if self.loop is not None:
+                self.loop.call_soon_threadsafe(self._drain)
 
     def _poll_join_queue(self):
         """Daemon poller: autonomous join requests + duration cap.
@@ -2106,7 +2908,54 @@ class DiscordVoiceSupervisor:
                         channel_id = req.get("channel_id") or "1559986508000133183"
                         self.request_autonomous_join(
                             agents, guild_id, channel_id,
-                            reason=req.get("reason", ""), text_channel=req.get("text_channel"))
+                            reason=req.get("reason", ""), text_channel=req.get("text_channel"),
+                            meeting_topic=req.get("meeting_topic"),
+                            meeting_leader=req.get("requested_by"),
+                            autonomous=req.get("autonomous", True))
+                        # Nov 13, 2026: an agent can call James and Jaunee
+                        # on voice. A bot cannot ring a user, so the agent(s)
+                        # join the voice channel and the person gets a DM
+                        # inviting them to join it.
+                        humans = req.get("humans") or []
+                        if isinstance(humans, str):
+                            humans = [h.strip() for h in humans.split(",") if h.strip()]
+                        if humans and getattr(self, "bridge", None) is not None:
+                            caller = req.get("requested_by") or (agents[0] if agents else "Morgan")
+                            for human in humans:
+                                user_id = HUMAN_VOICE_IDS.get(str(human).strip().title())
+                                if not user_id:
+                                    continue
+                                try:
+                                    self.bridge.invite_to_voice(
+                                        user_id, caller, guild_id, channel_id,
+                                        reason=req.get("reason", ""))
+                                except Exception:
+                                    pass
+                    # Persist the queue offset so a restart does not replay.
+                    try:
+                        (self.root / "work" / "voice-join-seen.txt").write_text(str(self._join_queue_seen))
+                    except Exception:
+                        pass
+                # Leave requests (Nov 13): /leave-voice writes a line to
+                # voice-leave-requests.jsonl; the poller picks it up so a
+                # leave works even if the slash handler's supervisor is
+                # not the one holding the session.
+                try:
+                    _lpath = self.root / "work" / "voice-leave-requests.jsonl"
+                    if _lpath.exists():
+                        _llines = _lpath.read_text().splitlines()
+                        for _lline in _llines[self._leave_queue_seen:]:
+                            self._leave_queue_seen += 1
+                            try:
+                                _lreq = json.loads(_lline)
+                            except ValueError:
+                                continue
+                            _lagent = str(_lreq.get("agent") or "").strip().title()
+                            if _lagent:
+                                self.request_leave(_lagent)
+                        (self.root / "work" / "voice-leave-seen.txt").write_text(str(self._leave_queue_seen))
+                except Exception:
+                    pass
                 # Duration cap for autonomous sessions.
                 now = _time.time()
                 for agent, session in list(self.sessions.items()):
@@ -2134,19 +2983,40 @@ class DiscordVoiceSupervisor:
                 item = self.requests.get_nowait()
             except queue.Empty:
                 return
-            if len(item) == 7:
+            if len(item) == 8:
+                kind, agent, guild_id, channel_id, text_channel, autonomous, reason, meeting = item
+            elif len(item) == 7:
                 kind, agent, guild_id, channel_id, text_channel, autonomous, reason = item
+                meeting = None
             else:
                 kind, agent, guild_id, channel_id, text_channel = item
-                autonomous, reason = False, ""
+                autonomous, reason, meeting = False, "", None
             if kind == "join":
-                asyncio.ensure_future(self._do_join(agent, guild_id, channel_id, text_channel, autonomous, reason))
+                asyncio.ensure_future(self._do_join(agent, guild_id, channel_id, text_channel, autonomous, reason, meeting))
             else:
                 asyncio.ensure_future(self._do_leave(agent))
 
-    async def _do_join(self, agent, guild_id, channel_id, text_channel, autonomous=False, reason=""):
+    async def _do_join(self, agent, guild_id, channel_id, text_channel, autonomous=False, reason="", meeting=None):
         if agent in self.sessions:
             self._post_text(agent, text_channel, "I'm already in a call. Use /leave-voice first if you want me somewhere else.")
+            return
+        if agent in self._joining:
+            return
+        self._joining.add(agent)
+        # Concurrent joins (Nov 13): the join lock + settle delay broke
+        # DAVE group formation -- the first agent joins an empty channel
+        # and its session stays pending forever, and later joiners cannot
+        # add to it. Concurrent joins let the gateway form the group
+        # atomically (proven 13:47/13:53). Greetings still serialize
+        # via the floor lock.
+        try:
+            await self._do_join_locked(agent, guild_id, channel_id, text_channel, autonomous, reason, meeting)
+        finally:
+            self._joining.discard(agent)
+        return
+
+    async def _do_join_locked(self, agent, guild_id, channel_id, text_channel, autonomous=False, reason="", meeting=None):
+        if agent in self.sessions:
             return
         # v12 multi-agent calls: any number of agents may join
         # the same channel. Speaking order is decided per turn in
@@ -2163,6 +3033,12 @@ class DiscordVoiceSupervisor:
             self._post_text(agent, text_channel, "I could not join that voice channel: " + str(error)[:180])
             return
         self.sessions[agent] = session
+        if meeting:
+            session.meeting_topic, session.meeting_agents = meeting[0], meeting[1]
+            self.meeting_state[str(channel_id)] = {
+                'leader': agent, 'topic': meeting[0],
+                'agents': list(meeting[1]), 'updated': set()}
+            asyncio.ensure_future(self._meeting_opening(session))
         if autonomous and reason:
             self._post_text(agent, text_channel, "Joined to discuss: " + str(reason)[:300])
         # v11 cascade default: join straight to the TTS greeting in
@@ -2212,10 +3088,130 @@ class DiscordVoiceSupervisor:
             spoken = await session.loop.run_in_executor(
                 None, lambda: speak(session.root, agent, "Hey, it's " + agent + " — I'm in the call now, go ahead whenever you're ready."))
             session.log("discord-call-join", agent + " joined voice channel " + str(channel_id))
-            await session._play(spoken["data"])
+            # Greet under the floor lock so multiple agents joining together
+            # do not talk over each other on entry.
+            _flock = self.voice_floor_lock(channel_id)
+            async with _flock:
+                await session._play(spoken["data"])
+            # Humans present at join heard this greeting; mark them so
+            # the welcome-greeting on voice-state-update does not
+            # greet them a second time. (Nov 13, 2026.)
+            session._greeted_humans.update(session.human_ids)
             session._debug('post_greeting', {**session._vc_state(), 'humans_in_channel': sorted(session.human_ids)})
         except Exception:
             session._post_text("I'm in the voice channel now — go ahead and talk, I'll answer by voice.")
+        # DAVE stuck-pending recovery: if this session never became ready
+        # (joined an empty channel), rejoin once others are present.
+        try:
+            asyncio.ensure_future(self._rejoin_if_stuck(
+                agent, guild_id, channel_id, text_channel, autonomous, reason, meeting))
+        except Exception:
+            pass
+
+    def meeting_next_responder(self, channel_id):
+        """In a meeting, who answers the leader's turn? First agent in
+        agenda order (excluding the leader) who has not yet updated.
+        Returns None when there is no meeting or everyone updated."""
+        st = self.meeting_state.get(str(channel_id))
+        if not st:
+            return None
+        for a in st.get('agents') or []:
+            if a != st.get('leader') and a not in st.get('updated', set()):
+                return a
+        return None
+
+    def meeting_mark_updated(self, channel_id, agent):
+        st = self.meeting_state.get(str(channel_id))
+        if st is not None and agent:
+            st.setdefault('updated', set()).add(agent)
+
+    def _meeting_context(self, session):
+        """Prompt context for the meeting leader, so her LLM drives the agenda."""
+        if not session.meeting_topic:
+            return ""
+        present = [a for a in session.meeting_agents if a != session.agent]
+        updated = sorted(session.meeting_updated)
+        remaining = [a for a in present if a not in session.meeting_updated]
+        humans = "James and/or Jaunee are in the call too; let them speak whenever they want, and answer them directly." if session.human_ids else "No humans are in the call; this is an agents-only meeting."
+        return (
+            "You are leading a voice meeting on: " + str(session.meeting_topic) + ". "
+            "Agents in the call: " + ", ".join(present) + ". " + humans + " "
+            "Ask each agent for a brief status update in turn, one at a time, by name. "
+            "Already updated: " + (", ".join(updated) if updated else "nobody yet") + ". "
+            "Still to hear from: " + (", ".join(remaining) if remaining else "everyone has updated") + ". "
+            "After an agent gives their update, thank them briefly and ask the next agent. "
+            "When every agent has updated, give a brief spoken summary of the key points and close the meeting."
+        )
+
+    async def _meeting_opening(self, session):
+        """Proactive meeting opening: wait for everyone to join, then open."""
+        try:
+            import time as _time
+            deadline = _time.time() + 30
+            while _time.time() < deadline:
+                if session.closed.is_set():
+                    return
+                present = self.voice_agents_in_channel(session.channel_id)
+                if all(a in present for a in session.meeting_agents):
+                    break
+                await asyncio.sleep(2.0)
+            if session.closed.is_set():
+                return
+            present = [a for a in session.meeting_agents if a != session.agent]
+            if not present:
+                return
+            humans_note = " James is here too." if session.human_ids else ""
+            opening = (
+                "Let's start our meeting on " + str(session.meeting_topic) + "." + humans_note +
+                " Quick round of updates. " + present[0] + ", what's your update?"
+            )
+            from staff.voice import speak as _speak
+            spoken = await session.loop.run_in_executor(
+                None, lambda: _speak(session.root, session.agent, opening))
+            _flock = self.voice_floor_lock(session.channel_id)
+            async with _flock:
+                await session._play(spoken["data"])
+            session._debug('meeting_opening', {'topic': str(session.meeting_topic), 'first': present[0]})
+        except Exception as error:
+            session._debug('meeting_opening_failed', {'error': str(error)[:120]})
+
+    async def _rejoin_if_stuck(self, agent, guild_id, channel_id, text_channel, autonomous=False, reason="", meeting=None):
+        """One-time rejoin for a DAVE session stuck pending (epoch 0)."""
+        try:
+            await asyncio.sleep(15.0)
+            session = self.sessions.get(agent)
+            if session is None or session.closed.is_set():
+                return
+            if getattr(session, '_rejoin_tried', False):
+                return
+            conn = getattr(session.vc, '_connection', None) if session.vc else None
+            sess = getattr(conn, 'dave_session', None) if conn else None
+            if sess is not None and getattr(sess, 'ready', False):
+                return
+            if sess is not None and getattr(sess, 'epoch', 0):
+                return
+            # Still pending: only rejoin if others are in the channel.
+            present = self.voice_agents_in_channel(channel_id)
+            others = [a for a in present if a != agent]
+            if not others and not session.human_ids:
+                return
+            session._rejoin_tried = True
+            session._debug('dave_rejoin_stuck', {'epoch': getattr(sess, 'epoch', None) if sess else None})
+            try:
+                await session.leave()
+            except Exception:
+                pass
+            self.sessions.pop(agent, None)
+            self._joining.discard(agent)
+            await asyncio.sleep(2.0)
+            await self._do_join(agent, guild_id, channel_id, text_channel, autonomous, reason, meeting)
+        except Exception as error:
+            try:
+                session = self.sessions.get(agent)
+                if session is not None:
+                    session._debug('dave_rejoin_failed', {'error': str(error)[:120]})
+            except Exception:
+                pass
 
     async def _do_leave(self, agent):
         session = self.sessions.get(agent)

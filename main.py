@@ -357,13 +357,28 @@ def impeccable_detect_tool(target: str, scope: str = "") -> str:
 
 @tool("Critique a design")
 def critique_design_tool(image_path: str, product: str, verdict: str, what_was_right: str, what_was_wrong: str, suggested_fix: str, agent: str = "Avery") -> str:
-    """Critique a generated design and turn the critique into a lesson for the next generation. Avery must look at the image first and report honestly what is right and what is wrong.
-    Inputs: image_path, product name, verdict (pass/partial/fail), what_was_right, what_was_wrong, suggested_fix (the prompt change that should prevent the wrong part next time; empty if none).
-    The critique is saved to work/design-critiques.jsonl and the suggested fix becomes a lesson in work/design-lessons.json, automatically applied to the next generation for that product.
+    """Critique a generated design and turn the critique into a lesson for the next generation. This tool looks at the image with a vision model FIRST — the vision verdict wins over any claimed verdict, so a design cannot be critiqued as a pass without being seen.
+    Inputs: image_path, product name, verdict (your read: pass/partial/fail), what_was_right, what_was_wrong, suggested_fix (the prompt change that should prevent the wrong part next time; empty if none).
+    The critique is saved to work/design-critiques.jsonl and the suggested fix becomes a lesson in work/design-lessons.json, automatically applied to the next generation for that product. If vision is unavailable, a pass is never recorded — the critique is saved as partial with 'vision unavailable'.
     """
     from staff.design_learning import critique_design
-    record = critique_design(PROJECT_DIR, image_path, product, verdict, what_was_right, what_was_wrong, suggested_fix=suggested_fix, text_found=("text" in what_was_wrong.lower() or "$" in what_was_wrong), agent=agent)
-    return f"CRITIQUE SAVED: {record['verdict']} for {product}. Lessons added: {record['lessons_added'] or 'none'}. Checks: {record['checks']}"
+    from staff.vision_inspect import inspect_image
+    try:
+        vision = inspect_image(PROJECT_DIR, image_path, agent=agent or "Avery", expected=product or None)
+        vision_verdict = str(vision.get("verdict") or "").lower()
+        text_found = bool(vision.get("text_found"))
+        fix = (vision.get("suggested_fix") or "").strip()
+        if fix.upper() == "NONE":
+            fix = ""
+        effective_fix = fix or suggested_fix
+        effective_wrong = (f"Vision saw text: {vision.get('text_seen')}" if text_found else (what_was_wrong or vision.get("verdict_line") or ""))
+        effective_verdict = vision_verdict if vision_verdict in ("pass", "partial", "fail") else verdict
+        vision_note = f" [vision: {vision_verdict}, text_found={text_found}]"
+    except Exception as exc:
+        effective_verdict, text_found, effective_fix, effective_wrong = "partial", False, suggested_fix, (what_was_wrong or "") + " [vision unavailable — could not verify the image, so no pass was recorded.]"
+        vision_note = f" [vision unavailable: {str(exc)[:120]}]"
+    record = critique_design(PROJECT_DIR, image_path, product, effective_verdict, what_was_right, effective_wrong, suggested_fix=effective_fix, text_found=text_found, agent=agent)
+    return f"CRITIQUE SAVED: {record['verdict']} for {product} (you claimed {verdict}){vision_note}. Lessons added: {record['lessons_added'] or 'none'}. Checks: {record['checks']}"
 
 @tool("Generate a design with learned lessons")
 def generate_learned_design(prompt: str, product: str, agent: str = "Avery") -> str:
@@ -372,13 +387,32 @@ def generate_learned_design(prompt: str, product: str, agent: str = "Avery") -> 
     Returns the saved PNG path in work/artifacts/.
     """
     from staff.design_images import generate_text_free
+    from staff.design_learning import critique_design
+    from staff.vision_inspect import inspect_image
     import hashlib
     data = generate_text_free(PROJECT_DIR, prompt, product=product, agent=agent)
     name = hashlib.sha256(data).hexdigest()[:16] + ".png"
     out = PROJECT_DIR / "work" / "artifacts" / name
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(data)
-    return f"LEARNED DESIGN SAVED: {out} — critique it with the critique tool before publishing, so the next design gets even better."
+    # Nov 6, 2026: every generated design is visually inspected before the
+    # agent reports it done — the vision verdict is recorded as a critique,
+    # so the QC gate can read it. A vision failure never blocks the file.
+    try:
+        vision = inspect_image(PROJECT_DIR, out, agent=agent or "Avery", expected=product or None)
+        vverdict = str(vision.get("verdict") or "partial").lower()
+        if vverdict not in ("pass", "partial", "fail"):
+            vverdict = "partial"
+        vfix = (vision.get("suggested_fix") or "").strip()
+        if vfix.upper() == "NONE":
+            vfix = ""
+        rec = critique_design(PROJECT_DIR, out, product, vverdict,
+            what_was_right=f"Vision saw: {vision.get('product_seen') or ''}; brand fit: {vision.get('brand_fit') or ''}",
+            what_was_wrong=(f"Vision saw text: {vision.get('text_seen')}" if vision.get("text_found") else (vision.get("verdict_line") or "")),
+            suggested_fix=vfix, text_found=bool(vision.get("text_found")), agent=agent or "Avery")
+        return f"LEARNED DESIGN SAVED: {out} — vision inspection verdict: {rec['verdict']} (text_found={bool(vision.get('text_found'))}). Only a vision pass can be approved, and never by the agent who generated it."
+    except Exception as exc:
+        return f"LEARNED DESIGN SAVED: {out} — vision inspection UNAVAILABLE ({str(exc)[:120]}). Do not claim to have seen it; inspect it with the inspect tool before publishing."
 
 @tool("Visually inspect a design or file")
 def inspect_design_tool(image_path: str, expected_product: str, agent: str) -> str:
@@ -391,15 +425,19 @@ def inspect_design_tool(image_path: str, expected_product: str, agent: str) -> s
     return f"VISION INSPECTION by {result['agent']} for {result['image']}: product seen: {result['product_seen']}; text seen: {result['text_seen']}; blank area: {result['blank_area']}; brand fit: {result['brand_fit']}; verdict: {result['verdict_line']}; suggested fix: {result['suggested_fix']}. Raw: {result['raw']}"
 
 @tool("Approve a design as a quality reference")
-def approve_design_tool(image_path: str, product: str, notation: str, agent: str = "Avery", as_reference: str = "no") -> str:
+def approve_design_tool(image_path: str, product: str, notation: str, agent: str = "Avery", as_reference: str = "no", approver: str = "") -> str:
     """Approve a verified, high-quality design and optionally mark it as a quality reference standard for its product. Only approve after vision inspection + checklist + critique all pass, or after a human has looked at it — never approve your own unchecked design, and never approve a design with AI text or the wrong product.
-    Inputs: image_path, product, notation (why this is a good standard, what future designs should match), agent (your name), as_reference ("yes" to mark it as the standard, "no" for approved-only).
-    The approver is recorded as the calling agent unless a human approver is named in the notes — James's sign-off is the true production standard and he can revoke any approval.
+    Inputs: image_path, product, notation (why this is a good standard, what future designs should match), agent (your name), as_reference ("yes" to mark it as the standard, "no" for approved-only), approver (the independent approver — a different agent, Donald, or James; self-approval is blocked by the QC gate, so an agent can never approve its own design).
+    The approver is recorded as given — James's sign-off is the true production standard and he can revoke any approval.
     """
     from staff.design_approval import approve_design
-    record = approve_design(PROJECT_DIR, image_path, product, approver=agent, agent=agent,
+    approver = (approver or "").strip()
+    if not approver or approver.lower() == (agent or "").strip().lower():
+        return ("APPROVAL BLOCKED: self-approval is not allowed by the QC gate. Name an independent approver "
+                "(a different agent, Donald, or James) in the approver argument — an agent can never approve its own design.")
+    record = approve_design(PROJECT_DIR, image_path, product, approver=approver, agent=agent,
                             verified_by=["vision", "checklist", "critique"], notation=notation,
-                            notes=f"Approved via CrewAI tool by {agent}.", as_reference=(as_reference.lower() == "yes"))
+                            notes=f"Approved via CrewAI tool by {agent}, approver {approver}.", as_reference=(as_reference.lower() == "yes"))
     return f"APPROVAL SAVED: {record['image_path']} status={record['status']} reference={record['reference']} notation={record['notation']}"
 
 @tool("List approved reference designs")

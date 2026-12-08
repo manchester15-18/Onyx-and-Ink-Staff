@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=8765
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git lsof procps ca-certificates nodejs npm ffmpeg gcc libopus0 \
+    && apt-get install -y --no-install-recommends git lsof procps ca-certificates nodejs npm ffmpeg gcc libopus0 libopus-dev python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Node 20 LTS (Debian trixie package, 20.19.x) for npm-based Jordan tools:

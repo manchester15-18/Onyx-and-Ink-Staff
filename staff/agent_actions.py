@@ -46,7 +46,7 @@ def artifact_mime(suffix):
 CATALOG = '''Actions (use exact names and argument keys):
 report {project:project name optional,title,text}; document {title,text}; word_document {title,text}; pdf {title,text}; spreadsheet {title,values:[[cells]]}; presentation {title,slides:[text]}; print_sheet {title,file_ids:[generated PNG/JPEG IDs]}; drive_search {query}; drive_download {id,name};
 email {to:one address or staff name or all_agents,subject,body,attachments:[file IDs optional]};
-design {prompt,model:schnell or klein,reference_file_id:optional generated PNG ID for klein edits}; upload {file_id}; share_drive {file_id}; files {}; project_context {}; staff_reports {name:morgan,avery,jordan,cameron,or all}; project_create {name,overview,reason,activate:false}; project_brief_update {project:optional current project,overview,reason}; staff_message {to:Morgan,Avery,Jordan,or Cameron,text,attachments:[generated file IDs optional]}; staff_group_post {text,attachments:[generated file IDs optional]}; voice_join {agents:Morgan,Avery,Jordan,or Cameron (comma-separated),reason:why a voice discussion is needed,channel_id:optional voice channel} (ask agents to join a Discord voice call on their own to discuss work together; the bridge picks the request up within seconds, the agents speak in their own voices, and results are posted to the text channels); discord_voice {text} (send a voice message in your own voice to the Discord staff channel); discord_poll {question,answers:[2-10 options],duration_hours:24} (post a native Discord poll to the staff channel); discord_poll_results {message_id} (read a posted poll's votes); discord_react {message_id,emoji} (react to a Discord message); discord_sticker {name} (send a server sticker by name); voice_tune {note} (refine your own voice direction; never tune another agent); workspace_files {};
+design {prompt,model:schnell or klein,reference_file_id:optional generated PNG ID for klein edits} (every design is automatically visually inspected after generation — the result carries the vision verdict and a critique is recorded for the QC gate; never report a design as done without reading that verdict); inspect_design {file_id:generated image ID, or path:work/... image path, product:optional} (visually inspect any image with a vision model and record a critique — use it for any image you generated or were given, before claiming what it shows); upload {file_id}; share_drive {file_id}; files {}; project_context {}; staff_reports {name:morgan,avery,jordan,cameron,or all}; project_create {name,overview,reason,activate:false}; project_brief_update {project:optional current project,overview,reason}; staff_message {to:Morgan,Avery,Jordan,or Cameron,text,attachments:[generated file IDs optional]}; staff_group_post {text,attachments:[generated file IDs optional]} (posts to the staff floor AND delivers to every other agent's private channel with a queued task, so a directive actually reaches everyone); voice_join {agents:Morgan,Avery,Jordan,Cameron,James,or Jaunee (comma-separated),reason:why a voice discussion is needed,channel_id:optional voice channel} (call agents and/or James and Jaunee on Discord voice to catch up, hand off work, or update each other on project deliverables; the bridge picks the request up within seconds, the agents join and speak in their own voices, and James/Jaunee get a direct message inviting them to join the voice channel; results are posted to the text channels); discord_voice {text} (send a voice message in your own voice to the Discord staff channel); discord_poll {question,answers:[2-10 options],duration_hours:24} (post a native Discord poll to the staff channel); discord_poll_results {message_id} (read a posted poll's votes); discord_react {message_id,emoji} (react to a Discord message); discord_sticker {name} (send a server sticker by name); voice_tune {note} (refine your own voice direction; never tune another agent); workspace_files {};
 products {query:optional}; product_update {id:optional existing/new product ID,title,description,price,image_file_id:optional uploaded/generated image,status:draft,ready,or published}; square_import_website {url:optional public store URL};
 github_site_files {query:optional}; github_site_read {path}; github_preview_patch {path,find,replace,summary}; github_preview_write {path,content,summary};
 github_main_files {query:optional}; github_main_read {path}; github_main_patch_request {path,find,replace,summary};
@@ -335,6 +335,51 @@ class Actions:
         else:
             gate='A preview-to-main pull request must be created on GitHub and explicitly approved by James before any merge. This action never merges, and the container cannot verify origin/main parity because it holds no site deploy key.'
         return {'result':('Preview change plan saved, NOT pushed.' if kind=='preview' else 'Main change plan saved, NOT merged.'),'plan_file':str(plan_path),'path':relative,'summary':summary.strip(),'gate':gate}
+    def inspect_design_file(self, path, product=None):
+        """Visually inspect an image file and record a critique (Nov 6, 2026).
+
+        Every agent uses this — in chat, in Discord, and in autonomous
+        cycles — so no agent ever reports on an image it has not actually
+        looked at. Runs staff.vision_inspect.inspect_image (free vision),
+        then records the result as a critique via critique_design, so the
+        QC gate in design_approval can read it. The vision verdict wins:
+        any text found forces a fail through the critique guard.
+        Never raises: on vision failure it returns inspection='unavailable'
+        and the caller must say so honestly instead of claiming to have
+        seen the image.
+        """
+        from staff.vision_inspect import inspect_image
+        from staff.design_learning import critique_design, infer_product
+        path = Path(path)
+        product = product or infer_product(path.stem) or "design"
+        try:
+            result = inspect_image(self.root, path, agent=self.agent, expected=product)
+        except Exception as exc:
+            return {"inspection": "unavailable", "error": str(exc)[:200],
+                    "note": "Vision service could not inspect this image — do not claim to have seen it."}
+        verdict = str(result.get("verdict") or "partial").lower()
+        if verdict not in ("pass", "partial", "fail"):
+            verdict = "partial"
+        text_found = bool(result.get("text_found"))
+        fix = (result.get("suggested_fix") or "").strip()
+        if fix.upper() == "NONE":
+            fix = ""
+        try:
+            record = critique_design(
+                self.root, path, product, verdict,
+                what_was_right=f"Vision saw: {result.get('product_seen') or ''}; brand fit: {result.get('brand_fit') or ''}; blank area: {result.get('blank_area') or ''}",
+                what_was_wrong=(f"Vision saw text: {result.get('text_seen')}" if text_found else (result.get("verdict_line") or "")),
+                suggested_fix=fix, text_found=text_found, agent=self.agent)
+            verdict = record["verdict"]
+        except Exception as exc:
+            return {"inspection": "done", "vision_verdict": verdict, "text_found": text_found,
+                    "product_seen": result.get("product_seen"), "text_seen": result.get("text_seen"),
+                    "brand_fit": result.get("brand_fit"), "suggested_fix": result.get("suggested_fix"),
+                    "critique": "unavailable", "error": str(exc)[:200]}
+        return {"inspection": "done", "vision_verdict": verdict, "text_found": text_found,
+                "product_seen": result.get("product_seen"), "text_seen": result.get("text_seen"),
+                "brand_fit": result.get("brand_fit"), "suggested_fix": result.get("suggested_fix"),
+                "critique_verdict": verdict}
     def execute(self,action,args):
         if not isinstance(args,dict):raise ValueError('Action arguments must be an object.')
         identifier=hashlib.sha256((self.run_id+self.agent+action+json.dumps(args,sort_keys=True)).encode()).hexdigest()
@@ -454,10 +499,35 @@ class Actions:
             sender_token = cfg.get('DISCORD_' + str(self.agent).upper() + '_BOT_TOKEN')
             if str(cfg.get('DISCORD_ENABLED','')).lower()=='true' and (cfg.get('DISCORD_BOT_TOKEN') or sender_token):
                 from staff.discord_bridge import DiscordBridge
-                result=DiscordBridge(self.root,None,None).send(self.agent,message,files,recipient)
+                bridge=DiscordBridge(self.root,None,None)
+                result=bridge.send(self.agent,message,files,recipient)
                 if recipient:
                     task=enqueue_staff_task(self.root,self.agent,recipient,message,active_project(self.root)[0])
                     result['task_id']=task['id']
+                elif action=='staff_group_post':
+                    # Fan out: a group post must reach every other agent,
+                    # not just sit on the staff floor. Deliver it to each
+                    # other agent's private channel and queue a task for
+                    # them, so a directive actually lands in their
+                    # context. One agent's failure must not block the
+                    # others.
+                    project=active_project(self.root)[0]
+                    deliveries=[];failures=[]
+                    for other in STAFF:
+                        if other==self.agent:continue
+                        try:
+                            delivery=bridge.send(self.agent,message,files,other)
+                            task=enqueue_staff_task(self.root,self.agent,other,message,project)
+                            deliveries.append({'agent':other,'channel':delivery.get('channel'),'message_id':delivery.get('message_id'),'task_id':task['id']})
+                        except Exception as e:
+                            failures.append({'agent':other,'error':str(e)[:200]})
+                    result['fanned_out']=[d['agent'] for d in deliveries]
+                    result['deliveries']=deliveries
+                    if failures:result['fan_out_failures']=failures
+                    if result['fanned_out']:
+                        result['result']='Discord staff-floor message posted and fanned out to '+', '.join(result['fanned_out'])+'.'
+                    else:
+                        result['result']='Discord staff-floor message posted; fan-out delivered to no one.'
                 return result
             raise ValueError('Enable Discord and save a bot token in Settings.')
         if action=='voice_join':
@@ -465,18 +535,28 @@ class Actions:
             # voice supervisor's poller (bridge process). No Discord
             # API call here, so this works from any agent cycle and
             # never depends on the retired shared bot token.
+            # Nov 13, 2026: agents can now call James and Jaunee too, not
+            # just each other. A bot cannot ring a user, so the bridge
+            # joins the agent(s) to the voice channel and sends James /
+            # Jaunee a direct message inviting them to join it.
             import json as _json, time as _time
             raw = a.get('agents') or a.get('agent') or ''
             if isinstance(raw, list):
-                agents = [str(x).strip().title() for x in raw]
+                names = [str(x).strip().title() for x in raw]
             else:
-                agents = [x.strip().title() for x in str(raw).split(',') if x.strip()]
-            agents = [x for x in agents if x in STAFF]
-            if not agents:
-                raise ValueError('Choose at least one of Morgan, Avery, Jordan, Cameron for voice_join.')
+                names = [x.strip().title() for x in str(raw).split(',') if x.strip()]
+            agents = [x for x in names if x in STAFF]
+            humans = [x for x in names if x in ('James', 'Jaunee')]
+            if not agents and not humans:
+                raise ValueError('Choose at least one of Morgan, Avery, Jordan, Cameron, James, or Jaunee for voice_join.')
+            # The calling agent joins too, so they are in the channel
+            # when the people they called arrive.
+            if self.agent in STAFF and self.agent not in agents:
+                agents = [self.agent] + agents
             cfg = dotenv_values(self.root/'.env')
             req = {
                 'agents': agents,
+                'humans': humans,
                 'guild_id': str(a.get('guild_id') or cfg.get('DISCORD_GUILD_ID') or '1559986506989568064'),
                 'channel_id': str(a.get('channel_id') or '1559986508000133183'),
                 'reason': self.text(a, 'reason', 300) or 'Agent-requested voice discussion',
@@ -484,11 +564,20 @@ class Actions:
                 'requested_by': self.agent,
                 'ts': _time.time(),
             }
+            # Meeting conductor (Nov 13, 2026): when a meeting_topic is
+            # given, the requester leads a voice meeting on that topic --
+            # Morgan opens it, asks each agent for an update in turn,
+            # then summarizes. Works with or without humans present.
+            _mt = str(a.get('meeting_topic') or a.get('meeting') or '').strip()
+            if _mt:
+                req['meeting_topic'] = _mt[:300]
             qpath = Path(self.root) / 'work' / 'voice-join-requests.jsonl'
             qpath.parent.mkdir(parents=True, exist_ok=True)
             with qpath.open('a') as f:
                 f.write(_json.dumps(req) + '\n')
-            return {'result': 'Voice join requested for ' + ', '.join(agents) + '. The bridge picks it up within seconds; results will be posted to the text channels.', 'agents': agents, 'reason': req['reason']}
+            called = ', '.join(agents + humans)
+            invite_note = (' and '.join(humans) + ' will get a direct message inviting them to join the voice channel. ' if humans else '')
+            return {'result': 'Voice call requested for ' + called + '. The bridge picks it up within seconds; ' + invite_note + 'results will be posted to the text channels.', 'agents': agents, 'humans': humans, 'reason': req['reason']}
         if action=='square_import_website':
 
             if self.agent!='Jordan':raise ValueError('Only Jordan manages Square catalog imports.')
@@ -642,7 +731,25 @@ class Actions:
                 data=generate_text_free(self.root,prompt,model,reference=reference,product=product,agent=self.agent)
             else:
                 data=generate(self.root,prompt,model,reference=reference)
-            return self.save('Design by '+self.agent,data,'.png','design')
+            result=self.save('Design by '+self.agent,data,'.png','design')
+            # Nov 6, 2026: every generated design is visually inspected
+            # before the agent reports it done — the vision verdict rides
+            # in the result, and a critique record is saved for the QC gate.
+            result['vision_inspection']=self.inspect_design_file(self.folder/(result['file_id']+'.png'),product)
+            return result
+        if action=='inspect_design':
+            # Visually inspect any image with a vision model and record a
+            # critique. Use for generated designs, Drive downloads, and
+            # any file James placed in work/ — before claiming what it shows.
+            if a.get('file_id'):
+                path=self.file(a['file_id'])
+            else:
+                raw=self.text(a,'path',500)
+                path=Path(raw)
+                if not path.is_absolute():path=self.root/raw
+            if path.suffix.lower() not in ('.png','.jpg','.jpeg','.webp'):raise ValueError('Choose a PNG, JPEG, or WebP image.')
+            product=self.text(a,'product',100) if a.get('product') else None
+            return self.inspect_design_file(path,product)
         if action=='doc_read':
             document=self.workspace.read_doc(self.text(a,'id',200))
             return {'title':document.get('title'),'text':self.doc_text(document)[:4000],'url':'https://docs.google.com/document/d/'+document.get('documentId','')+'/edit'}
